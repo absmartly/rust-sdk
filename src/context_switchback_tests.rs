@@ -4336,3 +4336,21 @@ fn unit_experiments_serialize_without_switchback_fields() {
         text
     );
 }
+
+// A rule-won switchback evaluates its rules once when its period is
+// resolved, and its cached reads evaluate them no more.
+#[test]
+fn rule_won_switchback_evaluates_its_rules_once_per_resolution() {
+    let mut experiment = switchback(1, "exp_rule", 2, HOUR);
+    experiment["assignmentRules"] = json!(ASSIGN_VARIANT_1);
+    let clock = Clock::new(ANCHOR + 10);
+    let mut ctx = context(&clock, data_of(vec![experiment]));
+    assert_eq!(ctx.treatment("exp_rule").unwrap(), 1);
+    assert_eq!(rule_evaluations(&ctx), 1);
+    assert_eq!(ctx.peek("exp_rule").unwrap(), 1);
+    assert_eq!(ctx.treatment("exp_rule").unwrap(), 1);
+    assert_eq!(rule_evaluations(&ctx), 1);
+    clock.set(ANCHOR + HOUR);
+    assert_eq!(ctx.treatment("exp_rule").unwrap(), 1);
+    assert_eq!(rule_evaluations(&ctx), 2);
+}
