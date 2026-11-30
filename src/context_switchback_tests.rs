@@ -543,10 +543,10 @@ fn same_period_is_cached_and_next_period_rolls_over_with_one_exposure_each() {
 fn variable_lookups_follow_the_period_and_expose_once_per_period() {
     let clock = Clock::new(ANCHOR);
     let mut ctx = context(&clock, data_of(vec![sb(3, HOUR)]));
-    // Listed once per variant that defines the key, as on main.
+    // Listed once however many variants define the key, as in 0.2.0.
     assert_eq!(
         ctx.variable_keys().unwrap(),
-        HashMap::from([("sb.arm".to_string(), vec!["exp_sb".to_string(); 3])])
+        HashMap::from([("sb.arm".to_string(), vec!["exp_sb".to_string()])])
     );
     assert_eq!(ctx.experiments().unwrap(), vec!["exp_sb".to_string()]);
     for i in 0..3 {
@@ -1091,12 +1091,7 @@ fn strict_mismatched_switchback_gives_way_on_a_shared_variable_key() {
         ctx.variable_keys().unwrap(),
         HashMap::from([(
             "sb.arm".to_string(),
-            vec![
-                "exp_sb".to_string(),
-                "exp_sb".to_string(),
-                "exp_unit".to_string(),
-                "exp_unit".to_string()
-            ]
+            vec!["exp_sb".to_string(), "exp_unit".to_string()]
         )])
     );
 
@@ -4077,40 +4072,32 @@ fn refresh_enabling_strict_audience_rebuilds_the_slot() {
     assert_eq!(ctx.pending(), 2);
 }
 
-// A switchback whose served variant lacks the key does not supply it, so the
-// lookup moves on; being assigned, it is still exposed, so control periods
-// read only through variables are recorded.
+// A switchback whose served variant lacks the key still decides it, as on
+// any shared key since 0.2.0: the default is returned, and only the deciding
+// switchback is exposed, so control periods read through variables are
+// recorded.
 #[test]
-fn assigned_switchback_without_the_key_is_exposed_by_a_variable_lookup() {
+fn assigned_switchback_without_the_key_decides_a_variable_lookup() {
     let mut first = switchback(1, "exp_a", 2, HOUR);
-    first["variants"] = json!([{"name": "A", "config": r#"{"other":0}"#}, {"name": "B", "config": r#"{"other":1}"#}]);
-    first["variants"][1]["config"] = json!(r#"{"sb.arm":1}"#);
-    first["variants"][0]["config"] = json!(r#"{"other":0}"#);
+    first["variants"] = json!([{"name": "A", "config": r#"{"other":0}"#}, {"name": "B", "config": r#"{"sb.arm":1}"#}]);
     let second = switchback(2, "exp_b", 2, HOUR);
     let clock = Clock::new(ANCHOR + 5);
     let mut ctx = context(&clock, data_of(vec![first, second]));
     // Period 0 draws arm 0, whose variant has no sb.arm.
     assert_eq!(EXPECTED_2_ARMS[0], 0);
     assert_eq!(ctx.peek("exp_a").unwrap(), 0);
-    assert_eq!(
-        ctx.variable_value("sb.arm", -1).unwrap(),
-        json!(EXPECTED_2_ARMS[0])
-    );
-    // exp_a is assigned (arm 0, a control without the key), so it is exposed
-    // as java-sdk does; only an unassigned switchback is walked past silently.
+    assert_eq!(ctx.peek_variable_value("sb.arm", -1).unwrap(), json!(-1));
+    assert_eq!(ctx.variable_value("sb.arm", -1).unwrap(), json!(-1));
     assert_eq!(
         queued(&mut ctx),
-        vec![
-            exposure(1, "exp_a", 0, ANCHOR + 5, true, true),
-            exposure(2, "exp_b", EXPECTED_2_ARMS[0], ANCHOR + 5, true, true),
-        ]
+        vec![exposure(1, "exp_a", 0, ANCHOR + 5, true, true)]
     );
 }
 
 // An overridden or rule-won switchback is not "assigned", but it applies, so
-// a variable lookup that walks past its key-less variant still exposes it.
+// it decides the key even when its variant lacks it, and alone is exposed.
 #[test]
-fn overridden_or_rule_won_switchback_without_the_key_is_exposed_by_a_variable_lookup() {
+fn overridden_or_rule_won_switchback_without_the_key_decides_a_variable_lookup() {
     for won_by_rule in [false, true] {
         let mut first = switchback(1, "exp_a", 2, HOUR);
         first["variants"] = json!([{"name": "A", "config": r#"{"other":0}"#}, {"name": "B", "config": r#"{"sb.arm":1}"#}]);
@@ -4124,29 +4111,23 @@ fn overridden_or_rule_won_switchback_without_the_key_is_exposed_by_a_variable_lo
         if !won_by_rule {
             ctx.set_override("exp_a", 0).unwrap();
         }
-        assert_eq!(
-            ctx.variable_value("sb.arm", -1).unwrap(),
-            json!(EXPECTED_2_ARMS[0])
-        );
+        assert_eq!(ctx.variable_value("sb.arm", -1).unwrap(), json!(-1));
         assert_eq!(
             queued(&mut ctx),
-            vec![
-                seen(
-                    1,
-                    "exp_a",
-                    UNIT_TYPE,
-                    0,
-                    ANCHOR + 5,
-                    false,
-                    true,
-                    !won_by_rule,
-                    false,
-                    false,
-                    false,
-                    won_by_rule
-                ),
-                exposure(2, "exp_b", EXPECTED_2_ARMS[0], ANCHOR + 5, true, true),
-            ],
+            vec![seen(
+                1,
+                "exp_a",
+                UNIT_TYPE,
+                0,
+                ANCHOR + 5,
+                false,
+                true,
+                !won_by_rule,
+                false,
+                false,
+                false,
+                won_by_rule
+            )],
             "won by rule: {}",
             won_by_rule
         );
