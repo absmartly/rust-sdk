@@ -4354,3 +4354,25 @@ fn rule_won_switchback_evaluates_its_rules_once_per_resolution() {
     assert_eq!(ctx.treatment("exp_rule").unwrap(), 1);
     assert_eq!(rule_evaluations(&ctx), 2);
 }
+
+// A period peeked earlier and exposed by a later read, with the cluster
+// unchanged, is stamped with the exposing read's time, not the peek's.
+#[test]
+fn a_later_read_in_the_period_stamps_its_own_time() {
+    let clock = Clock::new(ANCHOR + 5);
+    let mut ctx = context(&clock, data_of(vec![sb(2, HOUR)]));
+    assert_eq!(ctx.peek("exp_sb").unwrap(), EXPECTED_2_ARMS[0]);
+    clock.set(ANCHOR + 50);
+    assert_eq!(ctx.treatment("exp_sb").unwrap(), EXPECTED_2_ARMS[0]);
+    assert_eq!(
+        queued(&mut ctx),
+        vec![exposure(
+            1,
+            "exp_sb",
+            EXPECTED_2_ARMS[0],
+            ANCHOR + 50,
+            true,
+            true
+        )]
+    );
+}

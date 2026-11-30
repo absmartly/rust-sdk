@@ -573,6 +573,80 @@ impl std::fmt::Debug for ContextOptions {
 mod tests {
     use super::*;
 
+    /// `switchbackClusters` read through formats other than JSON text: an
+    /// `Option` wrapper reaches the map through `visit_some`, and every
+    /// non-map kind reads as `None`, as through serde_json.
+    #[test]
+    fn switchback_clusters_visitor_handles_every_kind() {
+        use serde::de::value::{Error, MapDeserializer};
+        use serde::de::IntoDeserializer;
+
+        struct NoneDe;
+        impl<'de> Deserializer<'de> for NoneDe {
+            type Error = Error;
+            fn deserialize_any<V: serde::de::Visitor<'de>>(self, v: V) -> Result<V::Value, Error> {
+                v.visit_none()
+            }
+            serde::forward_to_deserialize_any! {
+                bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+                bytes byte_buf option unit unit_struct newtype_struct seq tuple
+                tuple_struct map struct enum identifier ignored_any
+            }
+        }
+
+        struct Some_<D>(D);
+        impl<'de, D: Deserializer<'de, Error = Error>> Deserializer<'de> for Some_<D> {
+            type Error = Error;
+            fn deserialize_any<V: serde::de::Visitor<'de>>(self, v: V) -> Result<V::Value, Error> {
+                v.visit_some(self.0)
+            }
+            serde::forward_to_deserialize_any! {
+                bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+                bytes byte_buf option unit unit_struct newtype_struct seq tuple
+                tuple_struct map struct enum identifier ignored_any
+            }
+        }
+
+        let map = || {
+            MapDeserializer::<_, Error>::new(
+                vec![("b_unit", "city"), ("a_unit", "geo/city")].into_iter(),
+            )
+        };
+        let expected = Some(vec![
+            ("b_unit".to_string(), "city".to_string()),
+            ("a_unit".to_string(), "geo/city".to_string()),
+        ]);
+        assert_eq!(deserialize_switchback_clusters(map()).unwrap(), expected);
+        assert_eq!(
+            deserialize_switchback_clusters(Some_(map())).unwrap(),
+            expected
+        );
+
+        let none = |r: Result<Option<Vec<(String, String)>>, Error>| assert_eq!(r.unwrap(), None);
+        none(deserialize_switchback_clusters(true.into_deserializer()));
+        none(deserialize_switchback_clusters((-1i64).into_deserializer()));
+        none(deserialize_switchback_clusters(1u64.into_deserializer()));
+        none(deserialize_switchback_clusters(1.5f64.into_deserializer()));
+        none(deserialize_switchback_clusters("x".into_deserializer()));
+        none(deserialize_switchback_clusters(().into_deserializer()));
+        none(deserialize_switchback_clusters(
+            serde::de::value::SeqDeserializer::<_, Error>::new(vec![1u8, 2].into_iter()),
+        ));
+        none(deserialize_switchback_clusters(NoneDe));
+
+        // Bytes reach no overridden method, so the error names what is expected.
+        let err = deserialize_switchback_clusters(
+            serde::de::value::BytesDeserializer::<Error>::new(b"x"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("a JSON object of unit type names to attribute paths"),
+            "{}",
+            err
+        );
+    }
+
     #[test]
     fn test_negative_seed_round_trips_through_serialization() {
         let json = r#"{"experiments":[{"id":1,"name":"test","seedHi":-1,"seedLo":-2147483648,"trafficSeedHi":7,"trafficSeedLo":-5}]}"#;

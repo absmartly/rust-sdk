@@ -56,10 +56,43 @@ exposed and published exactly as in 0.2.0.
   its `unitType`. 0.3.0 serves the cluster's schedule, so units in a running
   switchback can change variant each period and are exposed once per period.
   Payloads without switchbacks are unaffected.
-- **Source compatibility:** the new `ExperimentData` fields mean an
-  exhaustive `ExperimentData { .. }` struct literal or pattern written
-  against 0.2.0 must add them (or end with `..Default::default()` / `..`).
-  JSON decoding and every other public type and method are unchanged.
+
+### Breaking
+
+- **BREAKING (source):** `ExperimentData` gained ten public fields
+  (`randomization_type`, `switchback_clusters`, `switchback_cluster_values`,
+  `switchback_start_at`, `switchback_period_ms`,
+  `switchback_carryover_duration_ms`, `switchback_burn_in_duration_ms`,
+  `switchback_burn_out_duration_ms`, `switchback_design_type`,
+  `switchback_estimand`). This is the only source break in 0.3.0: JSON
+  decoding, the wire format and every other public type and method are
+  unchanged.
+
+### Migrating from 0.2.0
+
+1. Update the dependency to `absmartly-sdk = "0.3"`.
+2. Code that builds `ExperimentData` with an exhaustive struct literal must
+   set the new fields. `ExperimentData` now implements `Default`, so end the
+   literal with `..Default::default()`:
+
+   ```rust
+   let experiment = ExperimentData {
+       id: 1,
+       name: "exp_test".into(),
+       unit_type: Some("session_id".into()),
+       // ...the fields you set in 0.2.0...
+       ..Default::default() // the switchback fields default to None
+   };
+   ```
+
+3. An exhaustive destructuring pattern needs `..`:
+
+   ```rust
+   let ExperimentData { id, name, unit_type, .. } = &experiment;
+   ```
+
+4. Code that decodes `ContextData` from JSON needs no change: the new fields
+   default to `None` when absent.
 
 ### Caller constraints
 
@@ -69,12 +102,19 @@ exposed and published exactly as in 0.2.0.
 
 ### Performance
 
-- Payloads without a switchback take the 0.2.0 code path: one flag check per
-  read, then the same cached lookup. Measured against 0.2.0 on 20 unit
-  experiments (release build, best of 5 interleaved runs, one pinned core),
-  warmed `treatment`, `peek` and variable reads are within about 1 ns
-  (1%), `Context::new` is 1% faster, and `refresh_with` is 3% faster; warmed
-  reads still do not allocate.
+Measured against 0.2.0 on 20 unit experiments, with and without one
+switchback in the same payload (release build, best of 6 interleaved runs
+on one pinned core):
+
+- Warmed `treatment`, `peek`, `variable_value` and `peek_variable_value` of
+  unit experiments are within 1% of 0.2.0 whether or not the payload has a
+  switchback, and do not allocate. A unit read beside a switchback tells the
+  two apart from the index lookup it already makes.
+- The first assignment of an experiment is about 3% faster (the installed
+  experiment data is shared instead of copied per assignment).
+- `Context::new` is within 1% of 0.2.0 for payloads without switchbacks,
+  and about 2% slower when a switchback is present (its cluster paths and
+  schedule are parsed once on install).
 - `ExperimentData` is 200 bytes larger, so cloning `ContextData` costs about
   3% more.
 

@@ -16,7 +16,7 @@ use crate::utils::{array_equals_shallow, hash_unit_value};
 pub type EventLogger = Box<dyn Fn(&Context, &str, Option<Value>) + Send + Sync>;
 
 struct Experiment {
-    data: ExperimentData,
+    data: Arc<ExperimentData>,
     variables: Vec<HashMap<String, Value>>,
     /// `data.assignment_rules` parsed once when the data is installed; `None`
     /// when there are none or they are not valid JSON.
@@ -94,7 +94,7 @@ fn switchback_period(def: &SwitchbackDef, experiment: &ExperimentData, now: i64)
 /// design, plus `unitType` when either side takes the legacy path. Seed,
 /// split and the analysis-only fields are not identity.
 fn same_switchback_identity(previous: &Experiment, installed: &Experiment) -> bool {
-    let (Some(old), Some(new)) = (&previous.switchback, &installed.switchback) else {
+    let (Some(_), Some(new)) = (&previous.switchback, &installed.switchback) else {
         return false;
     };
     let (a, b) = (&previous.data, &installed.data);
@@ -105,7 +105,8 @@ fn same_switchback_identity(previous: &Experiment, installed: &Experiment) -> bo
         && a.switchback_start_at == b.switchback_start_at
         && a.switchback_period_ms == b.switchback_period_ms
         && a.switchback_design_type == b.switchback_design_type
-        && ((old.sources.is_some() && new.sources.is_some()) || a.unit_type == b.unit_type)
+        // Equal cluster maps parse to the same sources, so `new` speaks for both.
+        && (new.sources.is_some() || a.unit_type == b.unit_type)
 }
 
 /// A unit's arm in one holdout epoch, shared by every assignment that
@@ -297,10 +298,10 @@ pub struct Context {
     clock: Option<Arc<dyn Fn() -> i64 + Send + Sync>>,
     #[cfg(test)]
     rule_evaluations: usize,
-    /// Switchback lookups made by `assign`.
+    /// Switchback lookups made by reads of a payload with a switchback.
     #[cfg(test)]
     switchback_lookups: usize,
-    /// Reads that went through the generic (switchback-aware) `assign`.
+    /// Reads that took the switchback-aware path.
     #[cfg(test)]
     generic_assigns: usize,
 }
@@ -560,7 +561,7 @@ impl Context {
                 })
             });
             let mut installed = Experiment {
-                data: experiment.clone(),
+                data: Arc::new(experiment.clone()),
                 variables,
                 rules,
                 rules_rev,
@@ -830,17 +831,20 @@ impl Context {
     /// `Err` before the context is ready and once it is finalizing or finalized.
     pub fn peek(&mut self, experiment_name: &str) -> Result<i32, String> {
         self.check_ready(true)?;
-        if !self.has_switchbacks {
-            return Ok(self.assign_unit(experiment_name).assignment.variant);
+        match self.assign_if_unit(experiment_name) {
+            Some(cached) => Ok(cached.assignment.variant),
+            None => Ok(self.peek_switchback(experiment_name)),
         }
-        Ok(self.peek_any(experiment_name))
     }
 
-    /// [`Self::peek`] for a payload with a switchback, kept out of line so
-    /// the unit path compiles as it did before switchbacks.
+    /// [`Self::peek`] for a switchback, kept out of line so unit reads
+    /// compile as they did before switchbacks.
     #[inline(never)]
-    fn peek_any(&mut self, experiment_name: &str) -> i32 {
-        self.assign(experiment_name, &mut None).0.assignment.variant
+    fn peek_switchback(&mut self, experiment_name: &str) -> i32 {
+        self.assign_switchback(experiment_name, &mut None)
+            .0
+            .assignment
+            .variant
     }
 
     /// The variant assigned to `experiment_name`; queues an exposure the first
@@ -848,25 +852,24 @@ impl Context {
     /// finalized.
     pub fn treatment(&mut self, experiment_name: &str) -> Result<i32, String> {
         self.check_ready(true)?;
-        if !self.has_switchbacks {
-            let a = &self.assign_unit(experiment_name).assignment;
-            let (variant, exposed) = (a.variant, a.exposed);
-            if !exposed {
-                if let Some(entry) = self.assignments.get_mut(experiment_name) {
-                    entry.assignment.exposed = true;
-                }
-                self.trigger_exposures(experiment_name, Slot::Unit);
+        let Some(cached) = self.assign_if_unit(experiment_name) else {
+            return Ok(self.treatment_switchback(experiment_name));
+        };
+        let (variant, exposed) = (cached.assignment.variant, cached.assignment.exposed);
+        if !exposed {
+            if let Some(entry) = self.assignments.get_mut(experiment_name) {
+                entry.assignment.exposed = true;
             }
-            return Ok(variant);
+            self.trigger_exposures(experiment_name, Slot::Unit);
         }
-        Ok(self.treatment_any(experiment_name))
+        Ok(variant)
     }
 
-    /// [`Self::treatment`] for a payload with a switchback, kept out of line
-    /// so the unit path compiles as it did before switchbacks.
+    /// [`Self::treatment`] for a switchback, kept out of line so unit reads
+    /// compile as they did before switchbacks.
     #[inline(never)]
-    fn treatment_any(&mut self, experiment_name: &str) -> i32 {
-        let (cached, slot) = self.assign(experiment_name, &mut None);
+    fn treatment_switchback(&mut self, experiment_name: &str) -> i32 {
+        let (cached, slot) = self.assign_switchback(experiment_name, &mut None);
         let (variant, exposed) = (cached.assignment.variant, cached.assignment.exposed);
 
         if !exposed {
@@ -945,10 +948,9 @@ impl Context {
         let mut now = None;
         for i in 0..candidate_count {
             let exp_name = self.index_variables[key][i].clone();
-            let cached = if self.has_switchbacks {
-                self.assign(&exp_name, &mut now).0
-            } else {
-                self.assign_unit(&exp_name)
+            let cached = match self.assign_if_unit(&exp_name) {
+                Some(cached) => cached,
+                None => self.assign_switchback(&exp_name, &mut now).0,
             };
             let a = &cached.assignment;
             if a.assigned || a.overridden || cached.rule.rule_override {
@@ -978,10 +980,9 @@ impl Context {
         let mut now = None;
         for i in 0..candidate_count {
             let exp_name = self.index_variables[key][i].clone();
-            let (cached, slot) = if self.has_switchbacks {
-                self.assign(&exp_name, &mut now)
-            } else {
-                (self.assign_unit(&exp_name), Slot::Unit)
+            let (cached, slot) = match self.assign_if_unit(&exp_name) {
+                Some(cached) => (cached, Slot::Unit),
+                None => self.assign_switchback(&exp_name, &mut now),
             };
             let a = &cached.assignment;
             let wins = a.assigned || a.overridden || cached.rule.rule_override;
@@ -1357,44 +1358,60 @@ impl Context {
         self.finalize()
     }
 
-    /// Make the cached assignment for `experiment_name` current, rebuilding
-    /// it when stale, and return it with where it is cached, so a cache hit
-    /// copies nothing. A switchback reads the clock into `now` unless the
-    /// caller already did; unit experiments never read it here.
-    fn assign(
+    /// Make a switchback's slot for the current period current, rebuilding it
+    /// when stale, and return it with where it is cached. Reads the clock
+    /// into `now` unless the caller already did. Out of line, so a unit read
+    /// beside switchbacks inlines only the unit refresh
+    /// ([`Self::assign_if_unit`]).
+    #[inline(never)]
+    fn assign_switchback(
         &mut self,
         experiment_name: &str,
         now: &mut Option<i64>,
     ) -> (&CachedAssignment, Slot) {
-        #[cfg(test)]
-        {
-            self.generic_assigns += 1;
-        }
-        let slot = if self.has_switchbacks && {
-            #[cfg(test)]
-            {
-                self.switchback_lookups += 1;
-            }
-            self.index
-                .get(experiment_name)
-                .is_some_and(|exp| exp.switchback.is_some())
-        } {
-            let now = *now.get_or_insert_with(|| self.now());
-            self.refresh_switchback(experiment_name, now)
-        } else {
-            self.refresh_assignment(experiment_name);
-            Slot::Unit
-        };
+        let now = *now.get_or_insert_with(|| self.now());
+        let slot = self.refresh_switchback(experiment_name, now);
         (self.cached(experiment_name, slot), slot)
     }
 
-    /// [`Context::assign`] for a payload without switchbacks: one
+    /// A unit read for a payload without switchbacks: one
     /// out-of-line call with `refresh_assignment` inlined into it, the shape
     /// the unit path had before switchbacks.
     #[inline(never)]
     fn assign_unit(&mut self, experiment_name: &str) -> &CachedAssignment {
-        self.refresh_assignment(experiment_name);
+        self.refresh_assignment::<false>(experiment_name);
         &self.assignments[experiment_name]
+    }
+
+    /// The current unit assignment for `experiment_name`, or `None` for a
+    /// switchback, which the caller resolves on its own path. A unit read
+    /// makes one out-of-line call whether or not the payload has a
+    /// switchback.
+    #[inline(always)]
+    fn assign_if_unit(&mut self, experiment_name: &str) -> Option<&CachedAssignment> {
+        if self.has_switchbacks {
+            self.assign_unit_beside_switchbacks(experiment_name)
+        } else {
+            Some(self.assign_unit(experiment_name))
+        }
+    }
+
+    /// [`Self::assign_unit`] for a payload with a switchback: the switchback
+    /// check reuses the index lookup the unit refresh makes anyway.
+    #[inline(never)]
+    fn assign_unit_beside_switchbacks(
+        &mut self,
+        experiment_name: &str,
+    ) -> Option<&CachedAssignment> {
+        #[cfg(test)]
+        {
+            self.generic_assigns += 1;
+            self.switchback_lookups += 1;
+        }
+        if self.refresh_assignment::<true>(experiment_name) {
+            return None;
+        }
+        Some(&self.assignments[experiment_name])
     }
 
     fn cached(&self, experiment_name: &str, slot: Slot) -> &CachedAssignment {
@@ -1416,13 +1433,19 @@ impl Context {
         }
     }
 
-    // Inlined into both callers, as it was into the one `assign` before
-    // switchbacks: out of line it costs warmed unit reads a call.
+    /// Make the unit assignment for `experiment_name` current. With
+    /// `SWITCHBACKS`, a switchback is left alone and `true` is returned, so
+    /// the caller resolves its slot instead; without, the check compiles
+    /// away. Inlined into its callers, as it was into the one unit `assign`
+    /// before switchbacks: out of line it costs warmed unit reads a call.
     #[inline(always)]
-    fn refresh_assignment(&mut self, experiment_name: &str) {
+    fn refresh_assignment<const SWITCHBACKS: bool>(&mut self, experiment_name: &str) -> bool {
+        let indexed = self.index.get(experiment_name);
+        if SWITCHBACKS && indexed.is_some_and(|exp| exp.switchback.is_some()) {
+            return true;
+        }
         let has_custom = self.cassignments.contains_key(experiment_name);
         let has_override = self.overrides.contains_key(experiment_name);
-        let indexed = self.index.get(experiment_name);
         let has_experiment = indexed.is_some();
 
         // A refresh only flags a coverage change; it is compared here, on
@@ -1440,14 +1463,14 @@ impl Context {
                     && indexed
                         .is_none_or(|exp| exp.data.id == a.id && exp.data.unit_type == a.unit_type)
                 {
-                    return;
+                    return false;
                 }
             } else if !has_experiment {
                 // A rule-won assignment is not "assigned" either, but its
                 // variant came from the experiment's rules, so it is rebuilt
                 // once the experiment is gone.
                 if !a.assigned && !cached.rule.rule_override {
-                    return;
+                    return false;
                 }
             } else if cached.rule.rule_override
                 || !has_custom
@@ -1465,7 +1488,7 @@ impl Context {
                         && cached.rule.variant_count == variant_count
                         && self.attrs_seq <= a.attrs_seq
                     {
-                        return;
+                        return false;
                     }
                     if self.rule_still_resolves(experiment_name) {
                         let attrs_seq = self.attrs_seq;
@@ -1473,12 +1496,13 @@ impl Context {
                         entry.rule.rules_rev = rules_rev;
                         entry.rule.variant_count = variant_count;
                         entry.assignment.attrs_seq = attrs_seq;
-                        return;
+                        return false;
                     }
                 }
             }
         }
         self.rebuild_assignment(experiment_name, has_custom, has_override);
+        false
     }
 
     /// The slow path of [`Self::refresh_assignment`], kept out of line so
@@ -1491,7 +1515,7 @@ impl Context {
         // experiment or was removed.
         debug_assert!(!self.switchbacks.contains_key(experiment_name));
 
-        let exp_data_opt = self.index.get(experiment_name).map(|e| e.data.clone());
+        let exp_data_opt = self.index.get(experiment_name).map(|e| Arc::clone(&e.data));
 
         let mut assignment = Assignment {
             eligible: true,
