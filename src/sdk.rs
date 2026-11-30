@@ -169,7 +169,7 @@ pub const SDK_NAME: &str = "absmartly-rust-sdk";
 /// The SDK version, the crate version from `Cargo.toml`.
 pub const SDK_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// The value sent as the `X-Agent` header: `<name>/<version>`, e.g.
-/// `absmartly-rust-sdk/0.2.0`.
+/// `absmartly-rust-sdk/0.3.0`.
 pub const SDK_AGENT: &str = concat!("absmartly-rust-sdk/", env!("CARGO_PKG_VERSION"));
 const RETRY_DELAY_MS: u64 = 50;
 

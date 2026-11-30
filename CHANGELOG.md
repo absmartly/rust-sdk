@@ -6,6 +6,78 @@ semantic versioning (under 0.x, a minor bump is a breaking release).
 
 ## [Unreleased]
 
+## [0.3.0] - Unreleased
+
+Adds switchback experiments (#12), matching java-sdk 1.10.0 and
+javascript-sdk 1.14.1. Experiments that are not switchbacks are assigned,
+exposed and published exactly as in 0.2.0.
+
+### Added
+
+- Switchback experiments, as in java-sdk (`SWITCHBACK.md`): an experiment
+  with `randomizationType: "switchback"` is served per cluster and period.
+  The first unit, in `switchbackClusters` order, whose attribute path gives a
+  value serves it, and that raw value (a non-empty string, or an integer as
+  its decimal text; never a float such as `3.0`) is the cluster key. The
+  variant is the platform's balanced-block draw for the period, pinned by its
+  golden vectors. Ineligible clusters give variant 0 with no exposure unless
+  overridden. Before `switchbackStartAt`, or with an unservable schedule,
+  there is no draw: overrides, assignment rules, strict audiences and full-on
+  still apply, and otherwise the result is variant 0 with no exposure.
+  Overrides, assignment rules, strict audiences, full-on, traffic and custom
+  assignments keep their unit-experiment exposure flags; holdouts never apply
+  to a switchback. Repeated reads of a period's cached assignment are exposed
+  once; a rebuild in the same period (a refresh or a custom assignment that
+  changes its inputs) can expose it again, as for unit experiments. A
+  same-period refresh that changes the number of variants draws the period
+  again, so a period never serves an arm the experiment no longer has. The
+  exposure is stamped with the time that chose the period (or, when a cluster
+  attribute changed since the period's cluster was read, with the time it was
+  read, so the Collector re-resolves the same cluster). On a shared variable
+  key a switchback competes like any other candidate (see 0.2.0's shared
+  variable key fix). The publish payload has no new fields.
+- `ExperimentData` reads the switchback fields: `randomization_type`,
+  `switchback_clusters`, `switchback_cluster_values`, `switchback_start_at`,
+  `switchback_period_ms`, `switchback_carryover_duration_ms`,
+  `switchback_burn_in_duration_ms`, `switchback_burn_out_duration_ms`,
+  `switchback_design_type` and `switchback_estimand`, all `Option`s that
+  default to `None` when absent from JSON. `ExperimentData` now implements
+  `Default`. The `switchbackClusters` order is kept when the data is decoded
+  from JSON text or bytes (including the `Client` fetch); through a
+  `serde_json::Value` it is the `Value`'s own order (sorted keys, unless a
+  dependency enables serde_json's `preserve_order`).
+- `absmartly::switchback` with the platform's switchback draw:
+  `assign_switchback`, `base_hash` and `fisher_yates_permutation`.
+
+### Changed
+
+- **Switchback experiments follow their schedule.** 0.2.0 ignored the
+  switchback fields and gave such an experiment a sticky unit assignment on
+  its `unitType`. 0.3.0 serves the cluster's schedule, so units in a running
+  switchback can change variant each period and are exposed once per period.
+  Payloads without switchbacks are unaffected.
+- **Source compatibility:** the new `ExperimentData` fields mean an
+  exhaustive `ExperimentData { .. }` struct literal or pattern written
+  against 0.2.0 must add them (or end with `..Default::default()` / `..`).
+  JSON decoding and every other public type and method are unchanged.
+
+### Caller constraints
+
+- Changing a cluster attribute mid-period, before the period is exposed, is
+  unsupported: set cluster attributes before a period's first read; a change
+  takes effect from the next period.
+
+### Performance
+
+- Payloads without a switchback take the 0.2.0 code path: one flag check per
+  read, then the same cached lookup. Measured against 0.2.0 on 20 unit
+  experiments (release build, best of 5 interleaved runs, one pinned core),
+  warmed `treatment`, `peek` and variable reads are within about 1 ns
+  (1%), `Context::new` is 1% faster, and `refresh_with` is 3% faster; warmed
+  reads still do not allocate.
+- `ExperimentData` is 200 bytes larger, so cloning `ContextData` costs about
+  3% more.
+
 ## [0.2.0] - 2026-11-27
 
 Covers every change since 0.1.0: the crate rename (#7), assignment and split
@@ -34,35 +106,6 @@ refresh fixes (#13).
   `set_override()` and a matching assignment rule win over a holdout.
   Holdout support itself does not change how payloads without holdouts
   assign or publish (exposures still gain `ruleOverride`; see Changed).
-- Switchback experiments, as in java-sdk (`SWITCHBACK.md`): an experiment
-  with `randomizationType: "switchback"` is served per cluster and period.
-  The first unit, in `switchbackClusters` order, whose attribute path gives a
-  value serves it, and that raw value (a non-empty string, or an integer as
-  its decimal text; never a float such as `3.0`) is the cluster key. The
-  variant is the platform's balanced-block draw for the period, pinned by its
-  golden vectors. Ineligible clusters give variant 0 with no exposure unless
-  overridden. Before `switchbackStartAt`, or with an unservable schedule,
-  there is no draw: overrides, assignment rules, strict audiences and full-on
-  still apply, and otherwise the result is variant 0 with no exposure.
-  Overrides, assignment rules, strict audiences, full-on, traffic and custom
-  assignments keep their unit-experiment exposure flags; holdouts never apply
-  to a switchback. Repeated reads of a period's cached assignment are exposed
-  once; a rebuild in the same period (a refresh or a custom assignment that
-  changes its inputs) can expose it again, as for unit experiments. A
-  same-period refresh that changes the number of variants draws the period
-  again, so a period never serves an arm the experiment no longer has. The
-  exposure is stamped with the time that chose the period (or, when a cluster
-  attribute changed since the period's cluster was read, with the time it was
-  read, so the Collector re-resolves the same cluster). Changing a cluster
-  attribute mid-period, before the period is exposed, is unsupported: callers
-  must set cluster attributes before a period's first read, and a change
-  takes effect from the next period. Switchback support itself does not
-  change how payloads without switchbacks assign or publish. The
-  `switchbackClusters` order is kept when the data is decoded from JSON text
-  or bytes; through a `serde_json::Value` it is the `Value`'s own order
-  (sorted keys, unless a dependency enables serde_json's `preserve_order`).
-- `absmartly::switchback` with the platform's switchback draw:
-  `assign_switchback`, `base_hash` and `fisher_yates_permutation`.
 
 ### Migrating from 0.1.0
 
@@ -96,13 +139,6 @@ below is listed against the published 0.1.0 crate.
 
 ### Breaking
 
-- **Switchback experiments are assigned differently.** Before 0.2.0 the SDK
-  ignored the switchback fields and served such an experiment a sticky unit
-  assignment on its `unitType`, which did not follow the schedule. It now
-  serves the cluster's schedule (see *Added*), so units in a running
-  switchback can change variant each period. Repeated reads of a period's
-  cached assignment are exposed once; a rebuild in the same period can
-  expose it again.
 - Audiences and rule conditions always see the client's `application` and
   `environment`. Only non-empty values are used, and a user attribute with
   the same name overrides them. They are not added to the publish payload,
@@ -121,13 +157,7 @@ below is listed against the published 0.1.0 crate.
   and `rule_override: false`. `ContextData` gained `holdouts` and
   `ExperimentData` gained `holdout_ids` and `holdout_type` the same way
   (`holdouts: vec![]`, `holdout_ids: vec![]`, `holdout_type: None`);
-  exhaustive destructuring patterns need `..`. `ExperimentData` also gained
-  the switchback fields (`randomization_type`, `switchback_clusters`,
-  `switchback_cluster_values`, `switchback_start_at`, `switchback_period_ms`,
-  `switchback_carryover_duration_ms`, `switchback_burn_in_duration_ms`,
-  `switchback_burn_out_duration_ms`, `switchback_design_type`,
-  `switchback_estimand`), all `Option`s that default to `None`, and now
-  implements `Default`, so a literal can end with `..Default::default()`.
+  exhaustive destructuring patterns need `..`.
   `Assignment` is unchanged.
 - **BREAKING:** the crate is imported as `absmartly` instead of
   `absmartly_sdk` (the package is still `absmartly-sdk`).

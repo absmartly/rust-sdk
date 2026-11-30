@@ -29,7 +29,7 @@ struct Experiment {
     /// holdouts never apply to one.
     holdouts: Vec<Arc<ExperimentData>>,
     /// Set when `data` is a switchback experiment.
-    switchback: Option<SwitchbackDef>,
+    switchback: Option<Box<SwitchbackDef>>,
 }
 
 /// A switchback experiment as installed.
@@ -470,6 +470,7 @@ impl Context {
         self.data = data;
         self.has_switchbacks = self.data.experiments.iter().any(is_switchback);
         let mut previous = std::mem::take(&mut self.index);
+        self.index.reserve(self.data.experiments.len());
         self.index_variables.clear();
         let holdouts_by_id: HashMap<i64, Arc<ExperimentData>> = self
             .data
@@ -549,12 +550,14 @@ impl Context {
             holdouts.sort_by_key(|holdout| holdout.id);
             holdouts.dedup_by_key(|holdout| holdout.id);
 
-            let switchback = is_switchback(experiment).then(|| SwitchbackDef {
-                generation: 0,
-                sources: switchback::sources(experiment.switchback_clusters.as_deref()),
-                seed: ((u64::from(experiment.seed_hi) << 32) | u64::from(experiment.seed_lo))
-                    as i64,
-                servable: switchback_schedule_servable(experiment),
+            let switchback = is_switchback(experiment).then(|| {
+                Box::new(SwitchbackDef {
+                    generation: 0,
+                    sources: switchback::sources(experiment.switchback_clusters.as_deref()),
+                    seed: ((u64::from(experiment.seed_hi) << 32) | u64::from(experiment.seed_lo))
+                        as i64,
+                    servable: switchback_schedule_servable(experiment),
+                })
             });
             let mut installed = Experiment {
                 data: experiment.clone(),
@@ -830,7 +833,14 @@ impl Context {
         if !self.has_switchbacks {
             return Ok(self.assign_unit(experiment_name).assignment.variant);
         }
-        Ok(self.assign(experiment_name, &mut None).0.assignment.variant)
+        Ok(self.peek_any(experiment_name))
+    }
+
+    /// [`Self::peek`] for a payload with a switchback, kept out of line so
+    /// the unit path compiles as it did before switchbacks.
+    #[inline(never)]
+    fn peek_any(&mut self, experiment_name: &str) -> i32 {
+        self.assign(experiment_name, &mut None).0.assignment.variant
     }
 
     /// The variant assigned to `experiment_name`; queues an exposure the first
@@ -849,6 +859,13 @@ impl Context {
             }
             return Ok(variant);
         }
+        Ok(self.treatment_any(experiment_name))
+    }
+
+    /// [`Self::treatment`] for a payload with a switchback, kept out of line
+    /// so the unit path compiles as it did before switchbacks.
+    #[inline(never)]
+    fn treatment_any(&mut self, experiment_name: &str) -> i32 {
         let (cached, slot) = self.assign(experiment_name, &mut None);
         let (variant, exposed) = (cached.assignment.variant, cached.assignment.exposed);
 
@@ -859,7 +876,7 @@ impl Context {
             self.trigger_exposures(experiment_name, slot);
         }
 
-        Ok(variant)
+        variant
     }
 
     /// Queue a goal. `properties` must be a JSON object or null; anything
@@ -1371,10 +1388,10 @@ impl Context {
         (self.cached(experiment_name, slot), slot)
     }
 
-    /// [`Context::assign`] for a payload without switchbacks: the same
-    /// single call into `refresh_assignment` the unit path always made, so
-    /// it inlines as it did before switchbacks.
-    #[inline(always)]
+    /// [`Context::assign`] for a payload without switchbacks: one
+    /// out-of-line call with `refresh_assignment` inlined into it, the shape
+    /// the unit path had before switchbacks.
+    #[inline(never)]
     fn assign_unit(&mut self, experiment_name: &str) -> &CachedAssignment {
         self.refresh_assignment(experiment_name);
         &self.assignments[experiment_name]
@@ -1399,6 +1416,9 @@ impl Context {
         }
     }
 
+    // Inlined into both callers, as it was into the one `assign` before
+    // switchbacks: out of line it costs warmed unit reads a call.
+    #[inline(always)]
     fn refresh_assignment(&mut self, experiment_name: &str) {
         let has_custom = self.cassignments.contains_key(experiment_name);
         let has_override = self.overrides.contains_key(experiment_name);
