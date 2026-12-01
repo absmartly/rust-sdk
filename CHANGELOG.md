@@ -6,7 +6,7 @@ semantic versioning (under 0.x, a minor bump is a breaking release).
 
 ## [Unreleased]
 
-## [0.3.0] - Unreleased
+## [0.3.0] - 2026-12-01
 
 Adds switchback experiments (#12), matching java-sdk 1.10.0 and
 javascript-sdk 1.14.1. Experiments that are not switchbacks are assigned,
