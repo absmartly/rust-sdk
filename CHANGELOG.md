@@ -66,17 +66,15 @@ exposed and published exactly as in 0.2.0. Also fixes the hardcoded
 
 ### Fixed
 
-- No behavior change: the `contains` audience operator is verified identical
-  to `in` (`[haystack, needle]`) for list, string, map and null operands by
-  a test that runs every `in` case through both.
 - `X-Application-Version` was always sent as `0`, with no way to set it, so
   every request was attributed to application version 0. **Affected:**
   every 0.1.0 and 0.2.0 user whose Collector reports or filters by
   application version. `ClientBuilder::application_version("1042")` now sets
   it, validated as in the Java and JavaScript SDKs: a whole number of 1 to
-  18 digits (whitespace trimmed) is sent as given, anything else (such as
-  `"2.4.1"`) as `0`. It applies to the context fetch, the fetch-based
-  `refresh()` and every publish. Clients that do not set it still send `0`,
+  18 digits (whitespace trimmed as JavaScript's `trim` does) is sent as
+  given, anything else (such as `"2.4.1"`) as `0`. It applies to the
+  context fetch, the fetch-based `refresh()`, the context's publisher and
+  `Client::publish`. Clients that do not set it still send `0`,
   as before. `Client::from_config` has no version option, because adding a
   field to `Config` would break `Config { .. }` literals.
 

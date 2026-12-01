@@ -444,7 +444,8 @@ async fn fetched_contexts_and_refresh_preserve_holdouts() {
 }
 
 /// A configured application version reaches `X-Application-Version` on the
-/// context fetch, the fetch-based refresh and the context's own publish; a
+/// context fetch, the fetch-based refresh, the context's own publish and
+/// `Client::publish`; a
 /// version the Collector cannot read as a whole number is sent as `0`, as in
 /// the Java and JavaScript SDKs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -476,9 +477,12 @@ async fn configured_application_version_is_sent_on_every_request() {
             context.refresh().unwrap();
             context.publish().unwrap();
         });
+        // Client::publish sends through the client's own path.
+        let params = context.get_publish_params();
+        sdk.publish(&params).await.unwrap();
         let captured = log.lock().unwrap();
         let methods: Vec<&str> = captured.iter().map(|c| c.method.as_str()).collect();
-        assert_eq!(methods, ["GET", "GET", "PUT"], "{:?}", configured);
+        assert_eq!(methods, ["GET", "GET", "PUT", "PUT"], "{:?}", configured);
         for request in captured.iter() {
             assert_eq!(
                 request.header("X-Application-Version"),

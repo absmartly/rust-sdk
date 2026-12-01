@@ -171,13 +171,20 @@ pub struct Client {
     application_version: String,
 }
 
+/// Whitespace as JavaScript's `String.prototype.trim` strips it (WhiteSpace
+/// and LineTerminator): Rust's `char::is_whitespace` differs on U+0085 (not
+/// JS whitespace) and U+FEFF (JS whitespace).
+fn is_js_whitespace(c: char) -> bool {
+    c != '\u{85}' && (c.is_whitespace() || c == '\u{feff}')
+}
+
 /// The `X-Application-Version` value for a configured version: 1 to 18 ASCII
-/// digits (after trimming whitespace) are sent as given, anything else as
+/// digits (after trimming whitespace as JavaScript does) are sent as given, anything else as
 /// `0`, as in java-sdk `Client.applicationVersionHeader` and javascript-sdk
 /// `applicationVersionHeader`. The Collector parses the header as a 64-bit
 /// integer and rejects the request otherwise.
 pub(crate) fn application_version_header(version: &str) -> String {
-    let version = version.trim();
+    let version = version.trim_matches(is_js_whitespace);
     if (1..=18).contains(&version.len()) && version.bytes().all(|b| b.is_ascii_digit()) {
         version.to_string()
     } else {
@@ -591,6 +598,11 @@ mod tests {
             ("1 2", "0"),
             ("v1", "0"),
             ("\u{0663}", "0"),
+            // Trimmed as JavaScript's String.prototype.trim does.
+            ("\u{feff}12", "12"),
+            ("12\u{85}", "0"),
+            ("\u{a0}12\u{2028}", "12"),
+            ("\u{3000}12\r\n", "12"),
         ] {
             assert_eq!(application_version_header(version), sent, "{:?}", version);
         }
