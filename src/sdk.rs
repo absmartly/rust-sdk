@@ -58,6 +58,7 @@ pub struct ClientBuilder {
     agent: Option<String>,
     timeout_ms: Option<u64>,
     retries: Option<u32>,
+    application_version: Option<String>,
 }
 
 impl ClientBuilder {
@@ -97,6 +98,16 @@ impl ClientBuilder {
 
     pub fn retries(mut self, retries: u32) -> Self {
         self.retries = Some(retries);
+        self
+    }
+
+    /// The application version sent as `X-Application-Version`, as in the
+    /// Java and JavaScript SDKs. The Collector reads the header as a whole
+    /// number, so only 1 to 18 ASCII digits are sent as given (after
+    /// trimming whitespace); anything else, such as `"2.4.1"`, is sent as
+    /// `0`, the value used when no version is set.
+    pub fn application_version(mut self, version: impl Into<String>) -> Self {
+        self.application_version = Some(version.into());
         self
     }
 
@@ -143,13 +154,35 @@ impl ClientBuilder {
 
         let client = client_builder(config.timeout_ms.unwrap_or(3000)).build()?;
 
-        Ok(Client { config, client })
+        let application_version =
+            application_version_header(self.application_version.as_deref().unwrap_or("0"));
+        Ok(Client {
+            config,
+            client,
+            application_version,
+        })
     }
 }
 
 pub struct Client {
     config: Config,
     client: HttpClient,
+    /// The `X-Application-Version` header value, already validated.
+    application_version: String,
+}
+
+/// The `X-Application-Version` value for a configured version: 1 to 18 ASCII
+/// digits (after trimming whitespace) are sent as given, anything else as
+/// `0`, as in java-sdk `Client.applicationVersionHeader` and javascript-sdk
+/// `applicationVersionHeader`. The Collector parses the header as a 64-bit
+/// integer and rejects the request otherwise.
+pub(crate) fn application_version_header(version: &str) -> String {
+    let version = version.trim();
+    if (1..=18).contains(&version.len()) && version.bytes().all(|b| b.is_ascii_digit()) {
+        version.to_string()
+    } else {
+        "0".to_string()
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -250,12 +283,16 @@ where
 /// `X-Agent` ([`SDK_AGENT`], `absmartly-rust-sdk/<version>`), `X-Environment`,
 /// `X-Application`, `X-Application-Version`, `Content-Type`, plus
 /// `User-Agent` when an agent is configured.
-fn with_headers(request: reqwest::RequestBuilder, config: &Config) -> reqwest::RequestBuilder {
+fn with_headers(
+    request: reqwest::RequestBuilder,
+    config: &Config,
+    application_version: &str,
+) -> reqwest::RequestBuilder {
     let mut request = request
         .header("Content-Type", "application/json")
         .header("X-API-Key", &config.api_key)
         .header("X-Agent", SDK_AGENT)
-        .header("X-Application-Version", "0");
+        .header("X-Application-Version", application_version);
     if !config.application.is_empty() {
         request = request.header("X-Application", &config.application);
     }
@@ -281,9 +318,13 @@ fn context_url(config: &Config) -> String {
 pub(crate) async fn fetch_context(
     client: &HttpClient,
     config: &Config,
+    application_version: &str,
 ) -> Result<ContextData, Error> {
     let url = context_url(config);
-    let resp = send_with_retry(config, || with_headers(client.get(&url), config)).await?;
+    let resp = send_with_retry(config, || {
+        with_headers(client.get(&url), config, application_version)
+    })
+    .await?;
     Ok(resp.json().await?)
 }
 
@@ -372,7 +413,7 @@ impl Client {
     }
 
     async fn fetch_context_data(&self) -> Result<ContextData, Error> {
-        fetch_context(&self.client, &self.config).await
+        fetch_context(&self.client, &self.config, &self.application_version).await
     }
 
     pub fn create_context_with<I, K, V>(
@@ -412,14 +453,15 @@ impl Client {
 
         context.set_publisher(Box::new(DefaultContextPublisher::from_config(
             self.config.clone(),
-            self.client.clone(),
+            self.application_version.clone(),
         )));
 
         let config = self.config.clone();
+        let application_version = self.application_version.clone();
         context.set_data_fetcher(Box::new(move || {
             run_blocking(async {
                 let client = blocking_client(config.timeout_ms.unwrap_or(3000))?;
-                fetch_context(&client, &config)
+                fetch_context(&client, &config, &application_version)
                     .await
                     .map_err(|e| format!("Refresh fetch failed: {}", e))
             })?
@@ -436,7 +478,13 @@ impl Client {
     }
 
     pub async fn publish(&self, params: &PublishParams) -> Result<(), Error> {
-        send_publish(&self.client, &self.config, params).await
+        send_publish(
+            &self.client,
+            &self.config,
+            &self.application_version,
+            params,
+        )
+        .await
     }
 }
 
@@ -509,11 +557,12 @@ where
 pub(crate) async fn send_publish(
     client: &HttpClient,
     config: &Config,
+    application_version: &str,
     params: &PublishParams,
 ) -> Result<(), Error> {
     let url = format!("{}/context", config.endpoint.trim_end_matches('/'));
     send_with_retry(config, || {
-        with_headers(client.put(&url), config).json(params)
+        with_headers(client.put(&url), config, application_version).json(params)
     })
     .await?;
     Ok(())
@@ -522,6 +571,30 @@ pub(crate) async fn send_publish(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn application_version_header_sends_only_whole_numbers_of_1_to_18_digits() {
+        for (version, sent) in [
+            ("0", "0"),
+            ("7", "7"),
+            ("1234", "1234"),
+            ("007", "007"),
+            ("  99\t", "99"),
+            ("123456789012345678", "123456789012345678"),
+            ("1234567890123456789", "0"),
+            ("", "0"),
+            ("   ", "0"),
+            ("2.4.1", "0"),
+            ("1e3", "0"),
+            ("-1", "0"),
+            ("+1", "0"),
+            ("1 2", "0"),
+            ("v1", "0"),
+            ("\u{0663}", "0"),
+        ] {
+            assert_eq!(application_version_header(version), sent, "{:?}", version);
+        }
+    }
     use std::collections::HashMap;
 
     #[test]

@@ -10,7 +10,8 @@ semantic versioning (under 0.x, a minor bump is a breaking release).
 
 Adds switchback experiments (#12), matching java-sdk 1.10.0 and
 javascript-sdk 1.14.1. Experiments that are not switchbacks are assigned,
-exposed and published exactly as in 0.2.0.
+exposed and published exactly as in 0.2.0. Also fixes the hardcoded
+`X-Application-Version` header (see Fixed).
 
 ### Added
 
@@ -48,6 +49,8 @@ exposed and published exactly as in 0.2.0.
   dependency enables serde_json's `preserve_order`).
 - `absmartly::switchback` with the platform's switchback draw:
   `assign_switchback`, `base_hash` and `fisher_yates_permutation`.
+- `ClientBuilder::application_version`, sent as `X-Application-Version`
+  (see Fixed).
 
 ### Changed
 
@@ -56,6 +59,19 @@ exposed and published exactly as in 0.2.0.
   its `unitType`. 0.3.0 serves the cluster's schedule, so units in a running
   switchback can change variant each period and are exposed once per period.
   Payloads without switchbacks are unaffected.
+
+### Fixed
+
+- `X-Application-Version` was always sent as `0`, with no way to set it, so
+  every request was attributed to application version 0. **Affected:**
+  every 0.1.0 and 0.2.0 user whose Collector reports or filters by
+  application version. `ClientBuilder::application_version("1042")` now sets
+  it, validated as in the Java and JavaScript SDKs: a whole number of 1 to
+  18 digits (whitespace trimmed) is sent as given, anything else (such as
+  `"2.4.1"`) as `0`. It applies to the context fetch, the fetch-based
+  `refresh()` and every publish. Clients that do not set it still send `0`,
+  as before. `Client::from_config` has no version option, because adding a
+  field to `Config` would break `Config { .. }` literals.
 
 ### Breaking
 

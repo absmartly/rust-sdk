@@ -63,8 +63,11 @@ let client = Client::builder()
     .timeout(5000)      // connection timeout in milliseconds
     .retries(3)         // max retry attempts
     .agent("my-agent")  // custom user agent string
+    .application_version("1042") // sent as X-Application-Version
     .build()?;
 ```
+
+`application_version` sets the `X-Application-Version` header, as in the Java and JavaScript SDKs. The Collector reads it as a whole number, so only a value of 1 to 18 digits (surrounding whitespace is trimmed) is sent as given; anything else, such as `"2.4.1"`, is sent as `0`, which is also the value when no version is set. It is a builder option only: `Config` keeps its 0.2.0 fields, so `Client::from_config` sends `0`.
 
 #### Positional Parameters
 

@@ -442,3 +442,51 @@ async fn fetched_contexts_and_refresh_preserve_holdouts() {
         3
     );
 }
+
+/// A configured application version reaches `X-Application-Version` on the
+/// context fetch, the fetch-based refresh and the context's own publish; a
+/// version the Collector cannot read as a whole number is sent as `0`, as in
+/// the Java and JavaScript SDKs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn configured_application_version_is_sent_on_every_request() {
+    for (configured, sent) in [
+        (Some("1234"), "1234"),
+        (Some(" 42 "), "42"),
+        (Some("2.4.1"), "0"),
+        (Some("1234567890123456789"), "0"),
+        (Some(""), "0"),
+        (None, "0"),
+    ] {
+        let (base, log) = start_mock_server().await;
+        let mut builder = Client::builder()
+            .endpoint(&base)
+            .api_key("k")
+            .application("www")
+            .environment("production");
+        if let Some(version) = configured {
+            builder = builder.application_version(version);
+        }
+        let sdk = builder.build().unwrap();
+        let mut context = sdk
+            .create_context([("session_id", "u1")], None)
+            .await
+            .unwrap();
+        context.treatment("exp_test").unwrap();
+        tokio::task::block_in_place(|| {
+            context.refresh().unwrap();
+            context.publish().unwrap();
+        });
+        let captured = log.lock().unwrap();
+        let methods: Vec<&str> = captured.iter().map(|c| c.method.as_str()).collect();
+        assert_eq!(methods, ["GET", "GET", "PUT"], "{:?}", configured);
+        for request in captured.iter() {
+            assert_eq!(
+                request.header("X-Application-Version"),
+                Some(sent),
+                "{} for {:?}",
+                request.method,
+                configured
+            );
+        }
+    }
+}
