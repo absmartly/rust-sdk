@@ -62,6 +62,9 @@ exposed and published exactly as in 0.2.0. Also fixes the hardcoded
 
 ### Fixed
 
+- No behavior change: the `contains` audience operator is verified identical
+  to `in` (`[haystack, needle]`) for list, string, map and null operands by
+  a test that runs every `in` case through both.
 - `X-Application-Version` was always sent as `0`, with no way to set it, so
   every request was attributed to application version 0. **Affected:**
   every 0.1.0 and 0.2.0 user whose Collector reports or filters by

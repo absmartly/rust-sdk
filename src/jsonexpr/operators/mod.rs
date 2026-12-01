@@ -934,3 +934,90 @@ mod tests {
         );
     }
 }
+
+/// `contains` is `in` under another name: every `in` case, run through both
+/// operators and through the evaluator's dispatch by name, gives the same
+/// result.
+#[cfg(test)]
+mod contains_is_in {
+    use super::*;
+    use serde_json::json;
+    use std::collections::HashMap;
+
+    /// `[haystack, needle, expected]`.
+    fn cases() -> Vec<(Value, Value, Value)> {
+        let t = Value::Bool(true);
+        let f = Value::Bool(false);
+        let n = Value::Null;
+        vec![
+            // Lists: an item equal to the needle, after conversion.
+            (json!([1, 2, 3]), json!(2), t.clone()),
+            (json!([1, 2, 3]), json!(4), f.clone()),
+            (json!([1, 2, 3]), json!("2"), t.clone()),
+            (json!(["1", "2"]), json!(2), t.clone()),
+            (json!(["a", "b"]), json!("b"), t.clone()),
+            (json!(["a", "b"]), json!("c"), f.clone()),
+            (json!([true, false]), json!(true), t.clone()),
+            (json!([]), json!(1), f.clone()),
+            (json!([[1]]), json!([1]), t.clone()),
+            // Strings: the needle, converted to a string, is a substring.
+            (json!("abc123"), json!("c12"), t.clone()),
+            (json!("abc123"), json!(123), t.clone()),
+            (json!("abc"), json!("d"), f.clone()),
+            (json!("is true"), json!(true), t.clone()),
+            (json!("abc"), json!(""), t.clone()),
+            (json!("abc"), json!([1]), f.clone()),
+            (json!(""), json!("a"), f.clone()),
+            // Maps: the needle, converted to a string, is a key.
+            (json!({"1": "x"}), json!(1), t.clone()),
+            (json!({"a": 1}), json!("a"), t.clone()),
+            (json!({"a": 1}), json!("b"), f.clone()),
+            (json!({"a": 1}), json!(1), f.clone()),
+            (json!({}), json!("a"), f.clone()),
+            // Null on either side, and haystacks that are not collections.
+            (n.clone(), json!("a"), n.clone()),
+            (json!(["a"]), n.clone(), n.clone()),
+            (n.clone(), n.clone(), n.clone()),
+            (json!(5), json!(5), n.clone()),
+            (json!(true), json!(true), n.clone()),
+        ]
+    }
+
+    #[test]
+    fn contains_matches_in_for_every_case() {
+        let evaluator = Evaluator::new(HashMap::new());
+        for (haystack, needle, expected) in cases() {
+            let args = json!([{"value": haystack}, {"value": needle}]);
+            let label = format!("haystack={} needle={}", haystack, needle);
+            assert_eq!(in_op(&evaluator, &args), expected, "in: {}", label);
+            assert_eq!(
+                contains_op(&evaluator, &args),
+                expected,
+                "contains: {}",
+                label
+            );
+            assert_eq!(
+                evaluator.evaluate(&json!({"in": args.clone()})),
+                expected,
+                "evaluate in: {}",
+                label
+            );
+            assert_eq!(
+                evaluator.evaluate(&json!({"contains": args.clone()})),
+                expected,
+                "evaluate contains: {}",
+                label
+            );
+        }
+    }
+
+    // Malformed argument lists are null under both names.
+    #[test]
+    fn contains_matches_in_for_malformed_arguments() {
+        let evaluator = Evaluator::new(HashMap::new());
+        for args in [json!({"value": 1}), json!([]), json!([{"value": ["a"]}])] {
+            assert_eq!(in_op(&evaluator, &args), Value::Null, "{}", args);
+            assert_eq!(contains_op(&evaluator, &args), Value::Null, "{}", args);
+        }
+    }
+}
