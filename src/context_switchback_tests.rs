@@ -4376,3 +4376,44 @@ fn a_later_read_in_the_period_stamps_its_own_time() {
         )]
     );
 }
+
+// An override keeps its variant when a same-period refresh removes that
+// arm, as for a unit experiment and as in java-sdk, whose override fast
+// path checks only the variant and the switchback identity. The variant's
+// cached config is what the override pinned.
+#[test]
+fn override_keeps_its_arm_when_a_refresh_removes_it_like_a_unit_experiment() {
+    let variants = |n: usize| -> Value {
+        (0..n)
+            .map(|i| json!({"name": i.to_string(), "config": format!(r#"{{"k":{}}}"#, i)}))
+            .collect()
+    };
+    for switchback in [true, false] {
+        let mut three = sb(3, HOUR);
+        three["variants"] = variants(3);
+        let mut two = sb(2, HOUR);
+        two["variants"] = variants(2);
+        if !switchback {
+            three["randomizationType"] = json!("unit");
+            two["randomizationType"] = json!("unit");
+        }
+        let clock = Clock::new(ANCHOR + 5);
+        let mut ctx = context(&clock, data_of(vec![three]));
+        ctx.set_override("exp_sb", 2).unwrap();
+        assert_eq!(
+            ctx.variable_value("k", -1).unwrap(),
+            json!(2),
+            "{}",
+            switchback
+        );
+        ctx.refresh_with(data_of(vec![two]));
+        assert_eq!(ctx.treatment("exp_sb").unwrap(), 2, "{}", switchback);
+        assert_eq!(
+            ctx.variable_value("k", -1).unwrap(),
+            json!(2),
+            "{}",
+            switchback
+        );
+        assert_eq!(ctx.pending(), 1, "{}", switchback);
+    }
+}

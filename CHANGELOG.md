@@ -30,8 +30,11 @@ exposed and published exactly as in 0.2.0. Also fixes the hardcoded
   to a switchback. Repeated reads of a period's cached assignment are exposed
   once; a rebuild in the same period (a refresh or a custom assignment that
   changes its inputs) can expose it again, as for unit experiments. A
-  same-period refresh that changes the number of variants draws the period
-  again, so a period never serves an arm the experiment no longer has. The
+  same-period refresh that changes the number of variants draws a scheduled
+  period again, so it never serves an arm the experiment no longer has; a
+  period won by an assignment rule is rechecked instead, and keeps its
+  variant and exposure while the rule still selects that arm. An override
+  keeps its variant, as for unit experiments. The
   exposure is stamped with the time that chose the period (or, when a cluster
   attribute changed since the period's cluster was read, with the time it was
   read, so the Collector re-resolves the same cluster). On a shared variable
