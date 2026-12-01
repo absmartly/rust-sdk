@@ -59,6 +59,10 @@ exposed and published exactly as in 0.2.0. Also fixes the hardcoded
   its `unitType`. 0.3.0 serves the cluster's schedule, so units in a running
   switchback can change variant each period and are exposed once per period.
   Payloads without switchbacks are unaffected.
+- The `ready` and `refresh` event-logger data (the context data as JSON)
+  now carries `randomizationType` and the `switchback*` fields when the
+  Collector sends them; 0.2.0 dropped those unknown fields. A logger that
+  snapshots that data sees the new keys.
 
 ### Fixed
 
@@ -122,17 +126,18 @@ exposed and published exactly as in 0.2.0. Also fixes the hardcoded
 ### Performance
 
 Measured against 0.2.0 on 20 unit experiments, with and without one
-switchback in the same payload (release build, best of 6 interleaved runs
-on one pinned core):
+switchback in the same payload (release build, interleaved runs on a
+pinned core; two independent measurements):
 
 - Warmed `treatment`, `peek`, `variable_value` and `peek_variable_value` of
-  unit experiments are within 1% of 0.2.0 whether or not the payload has a
-  switchback, and do not allocate. A unit read beside a switchback tells the
-  two apart from the index lookup it already makes.
-- The first assignment of an experiment is about 3% faster (the installed
+  unit experiments are within about 2% of 0.2.0 either way (between 4%
+  faster and 2% slower, depending on the experiment and the run) whether or
+  not the payload has a switchback, and do not allocate. A unit read beside
+  a switchback tells the two apart from the index lookup it already makes.
+- The first assignment of an experiment is 3 to 5% faster (the installed
   experiment data is shared instead of copied per assignment).
 - `Context::new` is within 1% of 0.2.0 for payloads without switchbacks,
-  and about 2% slower when a switchback is present (its cluster paths and
+  and 2 to 4% slower when a switchback is present (its cluster paths and
   schedule are parsed once on install).
 - `ExperimentData` is 200 bytes larger, so cloning `ContextData` costs about
   3% more.
