@@ -1,5 +1,3 @@
-use reqwest::Client as HttpClient;
-
 use crate::models::PublishParams;
 use crate::sdk::{blocking_client, run_blocking, send_publish, Config};
 
@@ -20,33 +18,32 @@ pub trait ContextPublisher: Send + Sync {
 /// failed delivery is returned as `Err` and the events stay pending.
 pub struct DefaultContextPublisher {
     config: Config,
+    /// The validated `X-Application-Version` value.
+    application_version: String,
 }
 
 impl DefaultContextPublisher {
     pub fn new(endpoint: impl Into<String>, api_key: impl Into<String>) -> Self {
-        let config = Config::new(endpoint, api_key, "", "");
-        let timeout = std::time::Duration::from_millis(config.timeout_ms.unwrap_or(3000));
-        let client = HttpClient::builder()
-            .timeout(timeout)
-            .build()
-            .unwrap_or_else(|_| HttpClient::new());
-        Self::from_config(config, client)
+        Self::from_config(Config::new(endpoint, api_key, "", ""), "0".to_string())
     }
 
-    pub(crate) fn from_config(config: Config, client: HttpClient) -> Self {
-        let _ = client;
-        Self { config }
+    pub(crate) fn from_config(config: Config, application_version: String) -> Self {
+        Self {
+            config,
+            application_version,
+        }
     }
 }
 
 impl ContextPublisher for DefaultContextPublisher {
     fn publish(&self, params: &PublishParams) -> Result<(), String> {
         let config = self.config.clone();
+        let application_version = self.application_version.clone();
         let params = params.clone();
         let timeout_ms = config.timeout_ms.unwrap_or(3000);
         run_blocking(async move {
             let client = blocking_client(timeout_ms)?;
-            send_publish(&client, &config, &params)
+            send_publish(&client, &config, &application_version, &params)
                 .await
                 .map_err(|e| format!("Publish failed: {}", e))
         })?

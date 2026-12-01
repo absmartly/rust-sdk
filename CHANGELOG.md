@@ -6,6 +6,143 @@ semantic versioning (under 0.x, a minor bump is a breaking release).
 
 ## [Unreleased]
 
+## [0.3.0] - Unreleased
+
+Adds switchback experiments (#12), matching java-sdk 1.10.0 and
+javascript-sdk 1.14.1. Experiments that are not switchbacks are assigned,
+exposed and published exactly as in 0.2.0. Also fixes the hardcoded
+`X-Application-Version` header (see Fixed).
+
+### Added
+
+- Switchback experiments, as in java-sdk (`SWITCHBACK.md`): an experiment
+  with `randomizationType: "switchback"` is served per cluster and period.
+  The first unit, in `switchbackClusters` order, whose attribute path gives a
+  value serves it, and that raw value (a non-empty string, or an integer as
+  its decimal text; never a float such as `3.0`) is the cluster key. The
+  variant is the platform's balanced-block draw for the period, pinned by its
+  golden vectors. Ineligible clusters give variant 0 with no exposure unless
+  overridden. Before `switchbackStartAt`, or with an unservable schedule,
+  there is no draw: overrides, assignment rules, strict audiences and full-on
+  still apply, and otherwise the result is variant 0 with no exposure.
+  Overrides, assignment rules, strict audiences, full-on, traffic and custom
+  assignments keep their unit-experiment exposure flags; holdouts never apply
+  to a switchback. Repeated reads of a period's cached assignment are exposed
+  once; a rebuild in the same period (a refresh or a custom assignment that
+  changes its inputs) can expose it again, as for unit experiments. A
+  same-period refresh that changes the number of variants draws a scheduled
+  period again, so it never serves an arm the experiment no longer has; a
+  period won by an assignment rule is rechecked instead, and keeps its
+  variant and exposure while the rule still selects that arm. An override
+  keeps its variant, as for unit experiments. The
+  exposure is stamped with the time that chose the period (or, when a cluster
+  attribute changed since the period's cluster was read, with the time it was
+  read, so the Collector re-resolves the same cluster). On a shared variable
+  key a switchback competes like any other candidate (see 0.2.0's shared
+  variable key fix). The publish payload has no new fields.
+- `ExperimentData` reads the switchback fields: `randomization_type`,
+  `switchback_clusters`, `switchback_cluster_values`, `switchback_start_at`,
+  `switchback_period_ms`, `switchback_carryover_duration_ms`,
+  `switchback_burn_in_duration_ms`, `switchback_burn_out_duration_ms`,
+  `switchback_design_type` and `switchback_estimand`, all `Option`s that
+  default to `None` when absent from JSON. `ExperimentData` now implements
+  `Default`. The `switchbackClusters` order is kept when the data is decoded
+  from JSON text or bytes (including the `Client` fetch); through a
+  `serde_json::Value` it is the `Value`'s own order (sorted keys, unless a
+  dependency enables serde_json's `preserve_order`).
+- `absmartly::switchback` with the platform's switchback draw:
+  `assign_switchback`, `base_hash` and `fisher_yates_permutation`.
+- `ClientBuilder::application_version`, sent as `X-Application-Version`
+  (see Fixed).
+
+### Changed
+
+- **Switchback experiments follow their schedule.** 0.2.0 ignored the
+  switchback fields and gave such an experiment a sticky unit assignment on
+  its `unitType`. 0.3.0 serves the cluster's schedule, so units in a running
+  switchback can change variant each period and are exposed once per period.
+  Payloads without switchbacks are unaffected.
+- The `ready` and `refresh` event-logger data (the context data as JSON)
+  now carries `randomizationType` and the `switchback*` fields when the
+  Collector sends them; 0.2.0 dropped those unknown fields. A logger that
+  snapshots that data sees the new keys.
+
+### Fixed
+
+- `X-Application-Version` was always sent as `0`, with no way to set it, so
+  every request was attributed to application version 0. **Affected:**
+  every 0.1.0 and 0.2.0 user whose Collector reports or filters by
+  application version. `ClientBuilder::application_version("1042")` now sets
+  it, validated as in the Java and JavaScript SDKs: a whole number of 1 to
+  18 digits (whitespace trimmed as JavaScript's `trim` does) is sent as
+  given, anything else (such as `"2.4.1"`) as `0`. It applies to the
+  context fetch, the fetch-based `refresh()`, the context's publisher and
+  `Client::publish`. Clients that do not set it still send `0`,
+  as before. `Client::from_config` has no version option, because adding a
+  field to `Config` would break `Config { .. }` literals.
+
+### Breaking
+
+- **BREAKING (source):** `ExperimentData` gained ten public fields
+  (`randomization_type`, `switchback_clusters`, `switchback_cluster_values`,
+  `switchback_start_at`, `switchback_period_ms`,
+  `switchback_carryover_duration_ms`, `switchback_burn_in_duration_ms`,
+  `switchback_burn_out_duration_ms`, `switchback_design_type`,
+  `switchback_estimand`). This is the only source break in 0.3.0: JSON
+  decoding, the wire format and every other public type and method are
+  unchanged.
+
+### Migrating from 0.2.0
+
+1. Update the dependency to `absmartly-sdk = "0.3"`.
+2. Code that builds `ExperimentData` with an exhaustive struct literal must
+   set the new fields. `ExperimentData` now implements `Default`, so end the
+   literal with `..Default::default()`:
+
+   ```rust
+   let experiment = ExperimentData {
+       id: 1,
+       name: "exp_test".into(),
+       unit_type: Some("session_id".into()),
+       // ...the fields you set in 0.2.0...
+       ..Default::default() // the switchback fields default to None
+   };
+   ```
+
+3. An exhaustive destructuring pattern needs `..`:
+
+   ```rust
+   let ExperimentData { id, name, unit_type, .. } = &experiment;
+   ```
+
+4. Code that decodes `ContextData` from JSON needs no change: the new fields
+   default to `None` when absent.
+
+### Caller constraints
+
+- Changing a cluster attribute mid-period, before the period is exposed, is
+  unsupported: set cluster attributes before a period's first read; a change
+  takes effect from the next period.
+
+### Performance
+
+Measured against 0.2.0 on 20 unit experiments, with and without one
+switchback in the same payload (release build, interleaved runs on a
+pinned core; two independent measurements):
+
+- Warmed `treatment`, `peek`, `variable_value` and `peek_variable_value` of
+  unit experiments are within about 2% of 0.2.0 either way (between 4%
+  faster and 2% slower, depending on the experiment and the run) whether or
+  not the payload has a switchback, and do not allocate. A unit read beside
+  a switchback tells the two apart from the index lookup it already makes.
+- The first assignment of an experiment is 3 to 5% faster (the installed
+  experiment data is shared instead of copied per assignment).
+- `Context::new` is within 1% of 0.2.0 for payloads without switchbacks,
+  and 2 to 4% slower when a switchback is present (its cluster paths and
+  schedule are parsed once on install).
+- `ExperimentData` is 200 bytes larger, so cloning `ContextData` costs about
+  3% more.
+
 ## [0.2.0] - 2026-11-27
 
 Covers every change since 0.1.0: the crate rename (#7), assignment and split
