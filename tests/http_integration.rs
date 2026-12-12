@@ -491,11 +491,15 @@ async fn configured_application_version_is_sent_on_every_request() {
                 request.method,
                 configured
             );
-            // reqwest advertises its decoders on every request, the PUT too.
-            let accept = request.header("Accept-Encoding").unwrap_or("");
-            let mut codings: Vec<&str> = accept.split(',').map(str::trim).collect();
-            codings.sort_unstable();
-            assert_eq!(codings, ["br", "gzip"], "{}", request.method);
+            // Only the context fetches ask for compression; the publish is
+            // sent as in 0.3.0. (reqwest's gzip/brotli features, which reach
+            // the application's own clients, would add it to the PUT too.)
+            let expected = if request.method == "GET" {
+                Some("gzip, br")
+            } else {
+                None
+            };
+            assert_eq!(request.header("Accept-Encoding"), expected);
         }
     }
 }
@@ -649,4 +653,55 @@ async fn context_bodies_without_content_encoding_still_load() {
     tokio::task::block_in_place(|| context.refresh().unwrap());
     assert_eq!(context.experiments().unwrap(), ["exp_plain"]);
     assert_eq!(log.lock().unwrap().len(), 2);
+}
+
+/// A body that cannot be decoded as its Content-Encoding says fails the
+/// context with the same `HttpError` an undecodable body gave in 0.3.0.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn undecodable_context_body_fails_with_http_error() {
+    for (coding, body) in [
+        ("gzip", b"not gzip".to_vec()),
+        ("deflate", b"not deflate".to_vec()),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            read_full_request(&mut stream).await;
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                coding,
+                body.len()
+            );
+            stream.write_all(head.as_bytes()).await.unwrap();
+            stream.write_all(&body).await.unwrap();
+        });
+        let sdk = Client::builder()
+            .endpoint(&base)
+            .api_key("k")
+            .application("www")
+            .environment("production")
+            .retries(0)
+            .build()
+            .unwrap();
+        let error = sdk
+            .create_context([("session_id", "u1")], None)
+            .await
+            .err()
+            .expect("an undecodable body fails the context");
+        assert!(
+            matches!(error, absmartly::Error::HttpError(ref e) if e.is_decode()),
+            "{}: {:?}",
+            coding,
+            error
+        );
+        assert!(
+            error
+                .to_string()
+                .starts_with("HTTP request failed: error decoding response body"),
+            "{}: {}",
+            coding,
+            error
+        );
+    }
 }

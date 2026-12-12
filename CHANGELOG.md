@@ -4,25 +4,40 @@ All notable changes to this crate are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the crate follows
 semantic versioning (under 0.x, a minor bump is a breaking release).
 
+## [Unreleased]
+
 ## [0.3.1] - Unreleased
 
 Context fetches are now compressed. Affects every user of `Client`: the
-`GET {endpoint}/context` (on create and on refresh) now sends
-`Accept-Encoding` listing gzip and br and decodes a gzip or Brotli response
-(the JavaScript SDK's `fetch` sends gzip, and br over https). Responses
-without `Content-Encoding` load as before. No public API changes.
+`GET {endpoint}/context`, on create and on refresh, asks for a gzip or
+Brotli body and decodes it. A smaller response is downloaded when the
+server compresses. A response without `Content-Encoding` loads as before,
+and there are no public API changes.
+
+### Changed
+
+- The context `GET` sends `Accept-Encoding: gzip, br`. This matches the
+  JavaScript SDK, whose `fetch` asks for gzip (and for br over https). The
+  publish `PUT` is unchanged.
 
 ### Fixed
 
-- The context fetch sent no `Accept-Encoding` and could not decode a gzip
-  body: a server or proxy that compressed the response anyway made context
-  creation fail with `HttpError` (`error decoding response body`). reqwest's
-  `gzip` and `brotli` features are now enabled. They add `async-compression`,
-  `flate2` (with the pure-Rust `miniz_oxide` backend) and the pure-Rust
-  `brotli` crate (no system library, no C build, no change to the minimum
-  Rust version). reqwest sends the same header on the publish `PUT`, as
-  the JavaScript SDK's `fetch` does; its (unread) response may now be
-  compressed.
+- A context response with `Content-Encoding: gzip` (from a server or proxy
+  that compressed it unasked) failed context creation with
+  `HttpError` (`error decoding response body`). gzip (`x-gzip`) and br
+  bodies are now decoded. An undecodable body, or one with any other
+  coding, still fails with that same error.
+
+### Dependencies
+
+- `flate2` (its default pure-Rust `miniz_oxide` backend) decodes gzip.
+  `brotli-decompressor` (decoder only) decodes br. `http` was already in
+  the build through reqwest. All are pure Rust, with no system library or
+  C build, and the minimum Rust version is unchanged. Together they add 8
+  small crates to the build.
+- reqwest's own `gzip`/`brotli` features are deliberately not enabled.
+  Cargo unifies features across a build, so enabling them would also
+  change the reqwest clients of any application that uses this crate.
 
 ## [0.3.0] - 2026-12-01
 

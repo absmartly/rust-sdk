@@ -209,7 +209,7 @@ pub const SDK_NAME: &str = "absmartly-rust-sdk";
 /// The SDK version, the crate version from `Cargo.toml`.
 pub const SDK_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// The value sent as the `X-Agent` header: `<name>/<version>`, e.g.
-/// `absmartly-rust-sdk/0.3.0`.
+/// `absmartly-rust-sdk/1.2.3`.
 pub const SDK_AGENT: &str = concat!("absmartly-rust-sdk/", env!("CARGO_PKG_VERSION"));
 const RETRY_DELAY_MS: u64 = 50;
 
@@ -321,7 +321,15 @@ fn context_url(config: &Config) -> String {
     )
 }
 
-/// `GET {endpoint}/context`, with the JS SDK client's headers and retries.
+/// The codings the context fetch asks for and [`decode_body`] decodes.
+const CONTEXT_ACCEPT_ENCODING: &str = "gzip, br";
+
+/// `GET {endpoint}/context`, with the JS SDK client's headers and retries,
+/// asking for a gzip or br body ([`CONTEXT_ACCEPT_ENCODING`]).
+///
+/// The body is decoded here rather than by reqwest's `gzip`/`brotli`
+/// features: Cargo unifies features, so enabling them would also change
+/// every reqwest client of an application that uses this crate.
 pub(crate) async fn fetch_context(
     client: &HttpClient,
     config: &Config,
@@ -330,9 +338,54 @@ pub(crate) async fn fetch_context(
     let url = context_url(config);
     let resp = send_with_retry(config, || {
         with_headers(client.get(&url), config, application_version)
+            .header(reqwest::header::ACCEPT_ENCODING, CONTEXT_ACCEPT_ENCODING)
     })
     .await?;
-    Ok(resp.json().await?)
+    let codings = resp
+        .headers()
+        .get(reqwest::header::CONTENT_ENCODING)
+        .map(|value| String::from_utf8_lossy(value.as_bytes()).into_owned());
+    let body = resp.bytes().await?;
+    let body = match codings.map(|codings| (decode_body(&codings, &body), codings)) {
+        Some((Ok(decoded), _)) => decoded,
+        // Parsed as is, so it fails as it did before the fetch asked for
+        // compression.
+        Some((Err(e), codings)) => {
+            warn!("Could not decode the {} context body: {}", codings, e);
+            body.to_vec()
+        }
+        None => body.to_vec(),
+    };
+    // Through reqwest's own JSON decoding, so a body that is not context
+    // JSON still fails with the same `Error::HttpError`.
+    Ok(reqwest::Response::from(http::Response::new(body))
+        .json()
+        .await?)
+}
+
+/// Undo the `Content-Encoding` list `codings` (applied in order, so undone
+/// last first). `identity` is a no-op; any other coding than gzip
+/// (`x-gzip`) and br is an error.
+fn decode_body(codings: &str, body: &[u8]) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut body = body.to_vec();
+    for coding in codings.rsplit(',').map(str::trim) {
+        let mut decoded = Vec::new();
+        if coding.eq_ignore_ascii_case("gzip") || coding.eq_ignore_ascii_case("x-gzip") {
+            flate2::read::MultiGzDecoder::new(&body[..]).read_to_end(&mut decoded)?;
+        } else if coding.eq_ignore_ascii_case("br") {
+            brotli_decompressor::Decompressor::new(&body[..], 4096).read_to_end(&mut decoded)?;
+        } else if coding.is_empty() || coding.eq_ignore_ascii_case("identity") {
+            continue;
+        } else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("unsupported Content-Encoding {:?}", coding),
+            ));
+        }
+        body = decoded;
+    }
+    Ok(body)
 }
 
 impl Client {
@@ -956,5 +1009,52 @@ mod tests {
             .environment("")
             .build()
             .is_err());
+    }
+
+    fn gzip(bytes: &[u8]) -> Vec<u8> {
+        use std::io::Write;
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(bytes).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    fn br(bytes: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        brotli::BrotliCompress(&mut &bytes[..], &mut out, &Default::default()).unwrap();
+        out
+    }
+
+    #[test]
+    fn decode_body_undoes_gzip_and_br_in_reverse_order() {
+        let json = br#"{"experiments":[]}"#;
+        for (codings, body) in [
+            ("gzip", gzip(json)),
+            ("GZIP", gzip(json)),
+            ("x-gzip", gzip(json)),
+            ("br", br(json)),
+            (" Br ", br(json)),
+            ("identity", json.to_vec()),
+            ("", json.to_vec()),
+            ("gzip, br", br(&gzip(json))),
+            ("br,gzip", gzip(&br(json))),
+            ("identity, gzip", gzip(json)),
+        ] {
+            assert_eq!(decode_body(codings, &body).unwrap(), json, "{:?}", codings);
+        }
+    }
+
+    #[test]
+    fn decode_body_rejects_unknown_codings_and_corrupt_bodies() {
+        let json = br#"{"experiments":[]}"#;
+        for (codings, body) in [
+            ("deflate", json.to_vec()),
+            ("zstd", json.to_vec()),
+            ("gzip", json.to_vec()),
+            ("br", json.to_vec()),
+            ("br", gzip(json)),
+            ("gzip", gzip(json)[..10].to_vec()),
+        ] {
+            assert!(decode_body(codings, &body).is_err(), "{:?}", codings);
+        }
     }
 }

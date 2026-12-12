@@ -23,14 +23,18 @@ regex = "1.10"
 thiserror = "1.0"
 md-5 = "0.10"
 base64 = "0.22"
-# gzip and brotli: the context GET advertises and decodes both (pure Rust).
-reqwest = { version = "0.12", features = ["json", "gzip", "brotli"] }
+reqwest = { version = "0.12", features = ["json"] }
+# Decoders for the context GET's gzip and br bodies (pure Rust). Not
+# reqwest's gzip/brotli features: those would reach the application's own
+# reqwest clients through Cargo feature unification.
+http = "1"
+flate2 = "1"
+brotli-decompressor = "6"
 tokio = { version = "1.0", features = ["rt-multi-thread", "time"] }
 urlencoding = "2.1"
 log = "0.4"
 
 [dev-dependencies]
 tokio = { version = "1.0", features = ["full", "test-util"] }
-# Encoders for the compressed context-fetch tests.
-flate2 = "1"
+# Encoder for the br context-fetch tests.
 brotli = "9"
