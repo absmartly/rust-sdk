@@ -4,7 +4,25 @@ All notable changes to this crate are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the crate follows
 semantic versioning (under 0.x, a minor bump is a breaking release).
 
-## [Unreleased]
+## [0.3.1] - Unreleased
+
+Context fetches are now compressed. Affects every user of `Client`: the
+`GET {endpoint}/context` (on create and on refresh) now sends
+`Accept-Encoding` listing gzip and br and decodes a gzip or Brotli response
+(the JavaScript SDK's `fetch` sends gzip, and br over https). Responses
+without `Content-Encoding` load as before. No public API changes.
+
+### Fixed
+
+- The context fetch sent no `Accept-Encoding` and could not decode a gzip
+  body: a server or proxy that compressed the response anyway made context
+  creation fail with `HttpError` (`error decoding response body`). reqwest's
+  `gzip` and `brotli` features are now enabled. They add `async-compression`,
+  `flate2` (with the pure-Rust `miniz_oxide` backend) and the pure-Rust
+  `brotli` crate (no system library, no C build, no change to the minimum
+  Rust version). reqwest sends the same header on the publish `PUT`, as
+  the JavaScript SDK's `fetch` does; its (unread) response may now be
+  compressed.
 
 ## [0.3.0] - 2026-12-01
 

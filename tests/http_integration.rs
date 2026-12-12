@@ -491,6 +491,162 @@ async fn configured_application_version_is_sent_on_every_request() {
                 request.method,
                 configured
             );
+            // reqwest advertises its decoders on every request, the PUT too.
+            let accept = request.header("Accept-Encoding").unwrap_or("");
+            let mut codings: Vec<&str> = accept.split(',').map(str::trim).collect();
+            codings.sort_unstable();
+            assert_eq!(codings, ["br", "gzip"], "{}", request.method);
         }
     }
+}
+
+/// Start a server that answers each `GET /context` with the next body in
+/// `bodies` (the last one repeats), encoded as the request's Accept-Encoding
+/// allows, preferring br, then gzip, then identity, as the cross-SDK context
+/// server does. Each response's Content-Encoding is logged with its request.
+async fn start_negotiating_server(
+    bodies: Vec<String>,
+) -> (String, Arc<Mutex<Vec<(Captured, String)>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let log_clone = log.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                continue;
+            };
+            let raw = read_full_request(&mut stream).await;
+            let cap = parse_request(&raw);
+            let accepted: Vec<String> = cap
+                .header("Accept-Encoding")
+                .unwrap_or("")
+                .split(',')
+                .map(|c| c.split(';').next().unwrap().trim().to_ascii_lowercase())
+                .collect();
+            let body = {
+                let log = log_clone.lock().unwrap();
+                bodies[log.len().min(bodies.len() - 1)].clone()
+            };
+            let (coding, encoded) = if accepted.iter().any(|c| c == "br") {
+                ("br", brotli_encode(body.as_bytes()))
+            } else if accepted.iter().any(|c| c == "gzip") {
+                ("gzip", gzip_encode(body.as_bytes()))
+            } else {
+                ("identity", body.into_bytes())
+            };
+            log_clone.lock().unwrap().push((cap, coding.to_string()));
+            let mut head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
+                encoded.len()
+            );
+            if coding != "identity" {
+                head.push_str(&format!("Content-Encoding: {}\r\n", coding));
+            }
+            head.push_str("\r\n");
+            let _ = stream.write_all(head.as_bytes()).await;
+            let _ = stream.write_all(&encoded).await;
+            let _ = stream.flush().await;
+        }
+    });
+    (base, log)
+}
+
+fn gzip_encode(bytes: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(bytes).unwrap();
+    encoder.finish().unwrap()
+}
+
+fn brotli_encode(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    brotli::BrotliCompress(&mut &bytes[..], &mut out, &Default::default()).unwrap();
+    out
+}
+
+fn named_experiment_body(name: &str) -> String {
+    serde_json::json!({"experiments": [{
+        "id": 1, "name": name, "unitType": "session_id", "iteration": 1,
+        "fullOnVariant": 1, "trafficSplit": [0.0, 1.0], "split": [0.5, 0.5],
+        "variants": [{"config": null}, {"config": null}]
+    }]})
+    .to_string()
+}
+
+/// The context fetch and its refresh advertise gzip and br, and the SDK
+/// decodes the br body the server then sends, including the refreshed data
+/// (cross-SDK contextFetchCompression and contextFetchBrotli).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn context_fetch_and_refresh_request_and_decode_gzip_and_br() {
+    let (base, log) = start_negotiating_server(vec![
+        named_experiment_body("exp_created"),
+        named_experiment_body("exp_refreshed"),
+    ])
+    .await;
+    let sdk = Client::new(&base, "k", "www", "production").unwrap();
+    let mut context = sdk
+        .create_context([("session_id", "u1")], None)
+        .await
+        .unwrap();
+    assert!(context.is_ready() && !context.is_failed());
+    assert_eq!(context.experiments().unwrap(), ["exp_created"]);
+    tokio::task::block_in_place(|| context.refresh().unwrap());
+    assert_eq!(context.experiments().unwrap(), ["exp_refreshed"]);
+
+    let log = log.lock().unwrap();
+    assert_eq!(log.len(), 2);
+    for (request, served) in log.iter() {
+        assert_eq!(request.method, "GET");
+        let accept = request.header("Accept-Encoding").unwrap_or("");
+        let codings: Vec<&str> = accept.split(',').map(str::trim).collect();
+        assert!(codings.contains(&"gzip"), "Accept-Encoding: {:?}", accept);
+        assert!(codings.contains(&"br"), "Accept-Encoding: {:?}", accept);
+        assert_eq!(served, "br");
+    }
+}
+
+/// A gzip body (a server that does not do br) is decoded on create and on
+/// refresh.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gzip_context_bodies_are_decoded() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        for name in ["exp_created", "exp_refreshed"] {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            read_full_request(&mut stream).await;
+            let encoded = gzip_encode(named_experiment_body(name).as_bytes());
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                encoded.len()
+            );
+            stream.write_all(head.as_bytes()).await.unwrap();
+            stream.write_all(&encoded).await.unwrap();
+        }
+    });
+    let sdk = Client::new(&base, "k", "www", "production").unwrap();
+    let mut context = sdk
+        .create_context([("session_id", "u1")], None)
+        .await
+        .unwrap();
+    assert_eq!(context.experiments().unwrap(), ["exp_created"]);
+    tokio::task::block_in_place(|| context.refresh().unwrap());
+    assert_eq!(context.experiments().unwrap(), ["exp_refreshed"]);
+}
+
+/// A response without Content-Encoding still loads: every other test here
+/// answers with a plain body, and this one pins it next to the encoded cases.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn context_bodies_without_content_encoding_still_load() {
+    let (base, log) = start_mock_server_with_body(named_experiment_body("exp_plain")).await;
+    let sdk = Client::new(&base, "k", "www", "production").unwrap();
+    let mut context = sdk
+        .create_context([("session_id", "u1")], None)
+        .await
+        .unwrap();
+    assert_eq!(context.experiments().unwrap(), ["exp_plain"]);
+    tokio::task::block_in_place(|| context.refresh().unwrap());
+    assert_eq!(context.experiments().unwrap(), ["exp_plain"]);
+    assert_eq!(log.lock().unwrap().len(), 2);
 }
