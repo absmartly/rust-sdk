@@ -1038,6 +1038,8 @@ mod tests {
             ("gzip, br", br(&gzip(json))),
             ("br,gzip", gzip(&br(json))),
             ("identity, gzip", gzip(json)),
+            // Two gzip members joined, as RFC 1952 allows.
+            ("gzip", [gzip(&json[..9]), gzip(&json[9..])].concat()),
         ] {
             assert_eq!(decode_body(codings, &body).unwrap(), json, "{:?}", codings);
         }

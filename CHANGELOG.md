@@ -25,8 +25,9 @@ and there are no public API changes.
 - A context response with `Content-Encoding: gzip` (from a server or proxy
   that compressed it unasked) failed context creation with
   `HttpError` (`error decoding response body`). gzip (`x-gzip`) and br
-  bodies are now decoded. An undecodable body, or one with any other
-  coding, still fails with that same error.
+  bodies are now decoded. A body that cannot be decoded as labelled (or
+  has another coding) is parsed as is, as in 0.3.0: it loads if it is plain
+  JSON, and otherwise fails with that same error.
 
 ### Dependencies
 

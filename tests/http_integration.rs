@@ -705,3 +705,32 @@ async fn undecodable_context_body_fails_with_http_error() {
         );
     }
 }
+
+/// A plain JSON body whose Content-Encoding does not apply (unsupported, or
+/// mislabelled) is parsed as is, and loads as it did in 0.3.0.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plain_context_body_with_an_undecodable_label_still_loads() {
+    for coding in ["deflate", "gzip", "br"] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            read_full_request(&mut stream).await;
+            let body = named_experiment_body("exp_plain");
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                coding,
+                body.len(),
+                body
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+        });
+        let sdk = Client::new(&base, "k", "www", "production").unwrap();
+        let context = sdk
+            .create_context([("session_id", "u1")], None)
+            .await
+            .unwrap();
+        assert!(context.is_ready() && !context.is_failed(), "{}", coding);
+        assert_eq!(context.experiments().unwrap(), ["exp_plain"], "{}", coding);
+    }
+}
