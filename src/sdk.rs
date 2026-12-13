@@ -377,19 +377,21 @@ fn decode_body(codings: &str, body: &[u8]) -> std::io::Result<Vec<u8>> {
 }
 
 fn decode_body_limited(codings: &str, body: &[u8], limit: u64) -> std::io::Result<Vec<u8>> {
-    use std::io::Read;
     let mut body = body.to_vec();
     for coding in codings.rsplit(',').map(str::trim) {
         let mut decoded = Vec::new();
-        // One byte past the limit tells a body of exactly `limit` from more.
         let read = if coding.eq_ignore_ascii_case("gzip") || coding.eq_ignore_ascii_case("x-gzip") {
-            flate2::read::MultiGzDecoder::new(&body[..])
-                .take(limit + 1)
-                .read_to_end(&mut decoded)?
+            read_capped(
+                flate2::read::MultiGzDecoder::new(&body[..]),
+                limit,
+                &mut decoded,
+            )?
         } else if coding.eq_ignore_ascii_case("br") {
-            brotli_decompressor::Decompressor::new(&body[..], 4096)
-                .take(limit + 1)
-                .read_to_end(&mut decoded)?
+            read_capped(
+                brotli_decompressor::Decompressor::new(&body[..], 4096),
+                limit,
+                &mut decoded,
+            )?
         } else if coding.is_empty() || coding.eq_ignore_ascii_case("identity") {
             continue;
         } else {
@@ -407,6 +409,18 @@ fn decode_body_limited(codings: &str, body: &[u8], limit: u64) -> std::io::Resul
         body = decoded;
     }
     Ok(body)
+}
+
+/// Read `reader` into `out`, stopping one byte past `limit` (which tells a
+/// body of exactly `limit` from more), so a decompression bomb is never
+/// inflated past it.
+fn read_capped(
+    reader: impl std::io::Read,
+    limit: u64,
+    out: &mut Vec<u8>,
+) -> std::io::Result<usize> {
+    use std::io::Read;
+    reader.take(limit + 1).read_to_end(out)
 }
 
 impl Client {
@@ -1110,5 +1124,24 @@ mod tests {
         let zeros = gzip(&vec![0u8; 65 * 1024 * 1024]);
         assert!(zeros.len() < 1024 * 1024);
         assert!(decode_body("gzip", &zeros).is_err());
+    }
+
+    #[test]
+    fn read_capped_pulls_one_byte_past_the_limit_and_no_more() {
+        struct Counting<R>(R, std::rc::Rc<std::cell::Cell<usize>>);
+        impl<R: std::io::Read> std::io::Read for Counting<R> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.0.read(buf)?;
+                self.1.set(self.1.get() + n);
+                Ok(n)
+            }
+        }
+        use std::io::Read;
+        let pulled = std::rc::Rc::new(std::cell::Cell::new(0));
+        let mut out = Vec::new();
+        let source = Counting(std::io::repeat(0).take(1 << 20), pulled.clone());
+        assert_eq!(read_capped(source, 1000, &mut out).unwrap(), 1001);
+        assert_eq!(out.len(), 1001);
+        assert_eq!(pulled.get(), 1001);
     }
 }
