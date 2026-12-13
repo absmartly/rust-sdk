@@ -365,24 +365,43 @@ pub(crate) async fn fetch_context(
         .await?)
 }
 
+/// The most bytes a context body may decode to, as in the Java SDK: a body
+/// that would decode to more is parsed as received.
+const MAX_DECODED_LENGTH: u64 = 64 * 1024 * 1024;
+
 /// Undo the `Content-Encoding` list `codings` (applied in order, so undone
 /// last first). `identity` is a no-op; any other coding than gzip
-/// (`x-gzip`) and br is an error.
+/// (`x-gzip`) and br, or a result over [`MAX_DECODED_LENGTH`], is an error.
 fn decode_body(codings: &str, body: &[u8]) -> std::io::Result<Vec<u8>> {
+    decode_body_limited(codings, body, MAX_DECODED_LENGTH)
+}
+
+fn decode_body_limited(codings: &str, body: &[u8], limit: u64) -> std::io::Result<Vec<u8>> {
     use std::io::Read;
     let mut body = body.to_vec();
     for coding in codings.rsplit(',').map(str::trim) {
         let mut decoded = Vec::new();
-        if coding.eq_ignore_ascii_case("gzip") || coding.eq_ignore_ascii_case("x-gzip") {
-            flate2::read::MultiGzDecoder::new(&body[..]).read_to_end(&mut decoded)?;
+        // One byte past the limit tells a body of exactly `limit` from more.
+        let read = if coding.eq_ignore_ascii_case("gzip") || coding.eq_ignore_ascii_case("x-gzip") {
+            flate2::read::MultiGzDecoder::new(&body[..])
+                .take(limit + 1)
+                .read_to_end(&mut decoded)?
         } else if coding.eq_ignore_ascii_case("br") {
-            brotli_decompressor::Decompressor::new(&body[..], 4096).read_to_end(&mut decoded)?;
+            brotli_decompressor::Decompressor::new(&body[..], 4096)
+                .take(limit + 1)
+                .read_to_end(&mut decoded)?
         } else if coding.is_empty() || coding.eq_ignore_ascii_case("identity") {
             continue;
         } else {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 format!("unsupported Content-Encoding {:?}", coding),
+            ));
+        };
+        if read as u64 > limit {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("decoded body exceeds {} bytes", limit),
             ));
         }
         body = decoded;
@@ -1064,5 +1083,32 @@ mod tests {
         ] {
             assert!(decode_body(codings, &body).is_err(), "{:?}", codings);
         }
+    }
+
+    #[test]
+    fn decode_body_refuses_a_body_that_decodes_past_the_limit() {
+        let json = br#"{"experiments":[]}"#;
+        let exact = json.len() as u64;
+        // The limit applies to each decoded stage, as in the Java SDK.
+        for (codings, body) in [("gzip", gzip(json)), ("br", br(json))] {
+            assert_eq!(
+                decode_body_limited(codings, &body, exact).unwrap(),
+                json,
+                "{:?}",
+                codings
+            );
+            let error = decode_body_limited(codings, &body, exact - 1).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                format!("decoded body exceeds {} bytes", exact - 1),
+                "{:?}",
+                codings
+            );
+        }
+        assert_eq!(MAX_DECODED_LENGTH, 64 * 1024 * 1024);
+        // 65 MiB of zeros, about 64 KiB of gzip: refused at the real limit.
+        let zeros = gzip(&vec![0u8; 65 * 1024 * 1024]);
+        assert!(zeros.len() < 1024 * 1024);
+        assert!(decode_body("gzip", &zeros).is_err());
     }
 }

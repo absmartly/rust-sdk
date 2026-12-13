@@ -25,13 +25,15 @@ and there are no public API changes.
 - A context response with `Content-Encoding: gzip` (from a server or proxy
   that compressed it unasked) failed context creation with
   `HttpError` (`error decoding response body`). gzip (`x-gzip`) and br
-  bodies are now decoded. A body that cannot be decoded as labelled (or
-  has another coding) is parsed as is, as in 0.3.0: it loads if it is plain
-  JSON, and otherwise fails with that same error.
+  bodies are now decoded. A body that cannot be decoded as labelled, has
+  another coding, or would decode to more than 64 MB (the Java SDK's limit)
+  is parsed as is, as in 0.3.0: it loads if it is plain JSON, and otherwise
+  fails with that same error.
 
 ### Dependencies
 
-- `flate2` (its default pure-Rust `miniz_oxide` backend) decodes gzip.
+- `flate2` (1.0.12 or later, whose default backend is the pure-Rust
+  `miniz_oxide`) decodes gzip.
   `brotli-decompressor` (decoder only) decodes br. `http` was already in
   the build through reqwest. All are pure Rust, with no system library or
   C build, and the minimum Rust version is unchanged. Together they add 8
