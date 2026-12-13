@@ -39,6 +39,11 @@ and there are no public API changes.
 - reqwest's own `gzip`/`brotli` features are deliberately not enabled.
   Cargo unifies features across a build, so enabling them would also
   change the reqwest clients of any application that uses this crate.
+  For the same reason, the SDK's own client turns reqwest's gzip, br and
+  deflate decoding off (`no_gzip`, `no_brotli`, `no_deflate`). An
+  application that enables those features therefore still gets the SDK's
+  decoder, including multi-member gzip, and its publish `PUT` still sends
+  no `Accept-Encoding`.
 
 ## [0.3.0] - 2026-12-01
 

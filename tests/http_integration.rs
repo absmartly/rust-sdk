@@ -761,3 +761,34 @@ async fn content_encoding_over_several_header_lines_is_decoded() {
         .unwrap();
     assert_eq!(context.experiments().unwrap(), ["exp_stacked"]);
 }
+
+/// A gzip body of two members, sent in separate writes, is decoded whole,
+/// also when the application has enabled reqwest's own gzip decoder (as
+/// this crate's dev-dependencies do).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn multi_member_gzip_context_body_is_decoded() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        read_full_request(&mut stream).await;
+        let body = named_experiment_body("exp_members");
+        let (first, second) = body.as_bytes().split_at(body.len() / 2);
+        let (first, second) = (gzip_encode(first), gzip_encode(second));
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            first.len() + second.len()
+        );
+        stream.write_all(head.as_bytes()).await.unwrap();
+        stream.write_all(&first).await.unwrap();
+        stream.flush().await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        stream.write_all(&second).await.unwrap();
+    });
+    let sdk = Client::new(&base, "k", "www", "production").unwrap();
+    let context = sdk
+        .create_context([("session_id", "u1")], None)
+        .await
+        .unwrap();
+    assert_eq!(context.experiments().unwrap(), ["exp_members"]);
+}
