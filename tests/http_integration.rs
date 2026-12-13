@@ -734,3 +734,30 @@ async fn plain_context_body_with_an_undecodable_label_still_loads() {
         assert_eq!(context.experiments().unwrap(), ["exp_plain"], "{}", coding);
     }
 }
+
+/// Content-Encoding split over two header lines is one list, undone from
+/// the last coding back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn content_encoding_over_several_header_lines_is_decoded() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        read_full_request(&mut stream).await;
+        let encoded = brotli_encode(&gzip_encode(
+            named_experiment_body("exp_stacked").as_bytes(),
+        ));
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\nContent-Encoding: br\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            encoded.len()
+        );
+        stream.write_all(head.as_bytes()).await.unwrap();
+        stream.write_all(&encoded).await.unwrap();
+    });
+    let sdk = Client::new(&base, "k", "www", "production").unwrap();
+    let context = sdk
+        .create_context([("session_id", "u1")], None)
+        .await
+        .unwrap();
+    assert_eq!(context.experiments().unwrap(), ["exp_stacked"]);
+}

@@ -341,21 +341,23 @@ pub(crate) async fn fetch_context(
             .header(reqwest::header::ACCEPT_ENCODING, CONTEXT_ACCEPT_ENCODING)
     })
     .await?;
+    // Several header lines form one list, in order (RFC 9110 5.3).
     let codings = resp
         .headers()
-        .get(reqwest::header::CONTENT_ENCODING)
-        .map(|value| String::from_utf8_lossy(value.as_bytes()).into_owned());
-    let body = resp.bytes().await?;
-    let body = match codings.map(|codings| (decode_body(&codings, &body), codings)) {
-        Some((Ok(decoded), _)) => decoded,
-        // Parsed as is, so it fails as it did before the fetch asked for
-        // compression.
-        Some((Err(e), codings)) => {
-            warn!("Could not decode the {} context body: {}", codings, e);
-            body.to_vec()
+        .get_all(reqwest::header::CONTENT_ENCODING)
+        .iter()
+        .map(|value| String::from_utf8_lossy(value.as_bytes()).into_owned())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut body = resp.bytes().await?;
+    if !codings.is_empty() {
+        match decode_body(&codings, &body) {
+            Ok(decoded) => body = decoded.into(),
+            // Parsed as is, so it fails as it did before the fetch asked for
+            // compression.
+            Err(e) => warn!("Could not decode the {} context body: {}", codings, e),
         }
-        None => body.to_vec(),
-    };
+    }
     // Through reqwest's own JSON decoding, so a body that is not context
     // JSON still fails with the same `Error::HttpError`.
     Ok(reqwest::Response::from(http::Response::new(body))
