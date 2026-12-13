@@ -1144,4 +1144,30 @@ mod tests {
         assert_eq!(out.len(), 1001);
         assert_eq!(pulled.get(), 1001);
     }
+
+    #[test]
+    fn each_coding_stops_reading_at_the_limit() {
+        // Incompressible bytes, so the encoded body is as long as the data
+        // and its damaged end lies far past the first 1001 decoded bytes.
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let data: Vec<u8> = (0..200_000)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                seed as u8
+            })
+            .collect();
+        for (codings, mut body) in [("gzip", gzip(&data)), ("br", br(&data))] {
+            body.truncate(body.len() - 16);
+            // An uncapped read would reach the cut and fail on it instead.
+            let error = decode_body_limited(codings, &body, 1000).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "decoded body exceeds 1000 bytes",
+                "{}",
+                codings
+            );
+        }
+    }
 }
