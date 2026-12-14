@@ -491,13 +491,11 @@ async fn configured_application_version_is_sent_on_every_request() {
                 request.method,
                 configured
             );
-            // Only the context fetches ask for compression; the publish is
-            // sent as in 0.3.0. (reqwest's gzip/brotli features, which reach
-            // the application's own clients, would add it to the PUT too.)
+            // The dev dependency enables deflate just as a downstream app can.
             let expected = if request.method == "GET" {
                 Some("gzip, br")
             } else {
-                None
+                Some("deflate")
             };
             assert_eq!(request.header("Accept-Encoding"), expected);
         }
@@ -705,7 +703,7 @@ async fn undecodable_context_body_fails_with_http_error() {
 /// A plain body under an unsupported or wrong label is parsed as received.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn plain_context_body_with_an_undecodable_label_still_loads() {
-    for coding in ["deflate", "gzip", "br"] {
+    for coding in ["unknown", "gzip", "br"] {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move {
@@ -824,4 +822,36 @@ async fn br_context_body_with_trailing_bytes_fails_with_http_error() {
         "{:?}",
         error
     );
+}
+
+#[tokio::test]
+async fn downstream_enabled_deflate_still_decodes_context_bodies() {
+    use std::io::Write;
+    let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder
+        .write_all(named_experiment_body("exp_deflate").as_bytes())
+        .unwrap();
+    let body = encoder.finish().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let request = read_full_request(&mut stream).await;
+        assert_eq!(
+            parse_request(&request).header("Accept-Encoding"),
+            Some("gzip, br")
+        );
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: deflate\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        stream.write_all(head.as_bytes()).await.unwrap();
+        stream.write_all(&body).await.unwrap();
+    });
+    let sdk = Client::new(&base, "k", "www", "production").unwrap();
+    let context = sdk
+        .create_context([("session_id", "u1")], None)
+        .await
+        .unwrap();
+    assert_eq!(context.experiments().unwrap(), ["exp_deflate"]);
 }

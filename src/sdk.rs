@@ -658,16 +658,10 @@ pub(crate) fn blocking_client(timeout_ms: u64) -> Result<HttpClient, String> {
         .map_err(|e| format!("Failed to build HTTP client: {}", e))
 }
 
-/// The SDK's reqwest client. Its automatic decompression is off even when
-/// the application enables reqwest's `gzip`/`brotli`/`deflate`/`zstd` features
-/// (Cargo unifies them into this crate's reqwest too): [`fetch_context`]
-/// decodes the body itself, and the publish sends no `Accept-Encoding`.
+/// Keep gzip and Brotli on the SDK's decoding path even when another crate
+/// enables those reqwest features. Other reqwest codecs retain their defaults.
 fn client_builder(timeout_ms: u64) -> reqwest::ClientBuilder {
-    let builder = HttpClient::builder()
-        .no_gzip()
-        .no_brotli()
-        .no_deflate()
-        .no_zstd();
+    let builder = HttpClient::builder().no_gzip().no_brotli();
     if timeout_ms == 0 {
         builder
     } else {

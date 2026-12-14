@@ -18,20 +18,12 @@ and there are no public API changes.
 
 - The context `GET` sends `Accept-Encoding: gzip, br`. This matches the
   JavaScript SDK, whose `fetch` asks for gzip (and for br over https).
-- The SDK's HTTP client no longer decompresses responses on its own, even
-  when an application turns on reqwest's `gzip`, `brotli`, `deflate` or
-  `zstd` features. Cargo also turns those features on for the SDK's
-  reqwest. Before, that made the SDK's client advertise and decode those
-  codings automatically. Now the client sets `no_gzip`, `no_brotli`,
-  `no_deflate` and `no_zstd`, and the SDK decodes the context body itself.
-  This affects only applications that turn on those reqwest features:
-  - Their publish `PUT` no longer sends the `Accept-Encoding` header that
-    reqwest added. The publish response is not read.
-  - A context response encoded with `deflate` or `zstd` no longer loads,
-    because the SDK asks only for gzip and br. No collector or proxy is
-    known to send either coding unasked.
-
-  Without those features, the publish `PUT` is unchanged.
+- The SDK decodes gzip and Brotli itself, even when an application enables
+  those reqwest features. In that case the publish `PUT` no longer advertises
+  those two codings automatically; its response body is not read. Other
+  reqwest codecs, including downstream-enabled deflate and zstd, retain
+  their previous automatic behavior. The context GET still advertises
+  only gzip and br.
 
 ### Fixed
 
@@ -42,7 +34,7 @@ and there are no public API changes.
   when it:
   - cannot be decoded as labelled;
   - is a br stream with bytes after it, or one that ends early;
-  - has another coding;
+  - has a coding that neither the SDK nor reqwest decoded;
   - would decode to more than 64 MB, the Java SDK's limit.
 
   Such a body loads if it is plain JSON, and otherwise fails with that same
@@ -56,8 +48,6 @@ and there are no public API changes.
   through reqwest. All are pure Rust, with no system library or C build,
   and the minimum Rust version is unchanged. Together they add 8 small
   crates to the build.
-- reqwest's minimum version rises from 0.12.0 to 0.12.4, the first release
-  with `no_zstd`. It has the same minimum Rust version (1.63).
 - reqwest's own `gzip`/`brotli` features are deliberately not enabled.
   Cargo unifies features across a build, so enabling them would also
   change the reqwest clients of any application that uses this crate.
