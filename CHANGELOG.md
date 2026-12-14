@@ -17,35 +17,50 @@ and there are no public API changes.
 ### Changed
 
 - The context `GET` sends `Accept-Encoding: gzip, br`. This matches the
-  JavaScript SDK, whose `fetch` asks for gzip (and for br over https). The
-  publish `PUT` is unchanged.
+  JavaScript SDK, whose `fetch` asks for gzip (and for br over https).
+- The SDK's HTTP client no longer decompresses responses on its own, even
+  when an application turns on reqwest's `gzip`, `brotli`, `deflate` or
+  `zstd` features. Cargo also turns those features on for the SDK's
+  reqwest. Before, that made the SDK's client advertise and decode those
+  codings automatically. Now the client sets `no_gzip`, `no_brotli`,
+  `no_deflate` and `no_zstd`, and the SDK decodes the context body itself.
+  This affects only applications that turn on those reqwest features:
+  - Their publish `PUT` no longer sends the `Accept-Encoding` header that
+    reqwest added. The publish response is not read.
+  - A context response encoded with `deflate` or `zstd` no longer loads,
+    because the SDK asks only for gzip and br. No collector or proxy is
+    known to send either coding unasked.
+
+  Without those features, the publish `PUT` is unchanged.
 
 ### Fixed
 
 - A context response with `Content-Encoding: gzip` (from a server or proxy
   that compressed it unasked) failed context creation with
   `HttpError` (`error decoding response body`). gzip (`x-gzip`) and br
-  bodies are now decoded. A body that cannot be decoded as labelled, has
-  another coding, or would decode to more than 64 MB (the Java SDK's limit)
-  is parsed as is, as in 0.3.0: it loads if it is plain JSON, and otherwise
-  fails with that same error.
+  bodies are now decoded. The body is parsed as received, as in 0.3.0,
+  when it:
+  - cannot be decoded as labelled;
+  - is a br stream with bytes after it, or one that ends early;
+  - has another coding;
+  - would decode to more than 64 MB, the Java SDK's limit.
+
+  Such a body loads if it is plain JSON, and otherwise fails with that same
+  error.
 
 ### Dependencies
 
-- `flate2` (1.0.12 or later, whose default backend is the pure-Rust
-  `miniz_oxide`) decodes gzip.
-  `brotli-decompressor` (decoder only) decodes br. `http` was already in
-  the build through reqwest. All are pure Rust, with no system library or
-  C build, and the minimum Rust version is unchanged. Together they add 8
-  small crates to the build.
+- `flate2` decodes gzip, and `brotli-decompressor` (decoder only) decodes
+  br. flate2 1.0.12 or later is required, the first version whose default
+  backend is the pure-Rust `miniz_oxide`. `http` was already in the build
+  through reqwest. All are pure Rust, with no system library or C build,
+  and the minimum Rust version is unchanged. Together they add 8 small
+  crates to the build.
+- reqwest's minimum version rises from 0.12.0 to 0.12.4, the first release
+  with `no_zstd`. It has the same minimum Rust version (1.63).
 - reqwest's own `gzip`/`brotli` features are deliberately not enabled.
   Cargo unifies features across a build, so enabling them would also
   change the reqwest clients of any application that uses this crate.
-  For the same reason, the SDK's own client turns reqwest's gzip, br and
-  deflate decoding off (`no_gzip`, `no_brotli`, `no_deflate`). An
-  application that enables those features therefore still gets the SDK's
-  decoder, including multi-member gzip, and its publish `PUT` still sends
-  no `Accept-Encoding`.
 
 ## [0.3.0] - 2026-12-01
 

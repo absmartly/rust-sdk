@@ -349,17 +349,19 @@ pub(crate) async fn fetch_context(
         .map(|value| String::from_utf8_lossy(value.as_bytes()).into_owned())
         .collect::<Vec<_>>()
         .join(", ");
-    let mut body = resp.bytes().await?;
-    if !codings.is_empty() {
-        match decode_body(&codings, &body) {
-            Ok(decoded) => body = decoded.into(),
-            // Parsed as is, so it fails as it did before the fetch asked for
-            // compression.
-            Err(e) => warn!("Could not decode the {} context body: {}", codings, e),
-        }
+    if codings.is_empty() {
+        return Ok(resp.json().await?);
     }
+    let body = resp.bytes().await?;
+    let body = match decode_body(&codings, &body) {
+        Ok(decoded) => decoded.into(),
+        Err(e) => {
+            warn!("Could not decode the {} context body: {}", codings, e);
+            body
+        }
+    };
     // Through reqwest's own JSON decoding, so a body that is not context
-    // JSON still fails with the same `Error::HttpError`.
+    // JSON fails with the same `Error::HttpError` as an unencoded one.
     Ok(reqwest::Response::from(http::Response::new(body))
         .json()
         .await?)
@@ -371,56 +373,98 @@ const MAX_DECODED_LENGTH: u64 = 64 * 1024 * 1024;
 
 /// Undo the `Content-Encoding` list `codings` (applied in order, so undone
 /// last first). `identity` is a no-op; any other coding than gzip
-/// (`x-gzip`) and br, or a result over [`MAX_DECODED_LENGTH`], is an error.
+/// (`x-gzip`) and br, a malformed stage, or a stage over
+/// [`MAX_DECODED_LENGTH`] is an error.
 fn decode_body(codings: &str, body: &[u8]) -> std::io::Result<Vec<u8>> {
     decode_body_limited(codings, body, MAX_DECODED_LENGTH)
 }
 
 fn decode_body_limited(codings: &str, body: &[u8], limit: u64) -> std::io::Result<Vec<u8>> {
-    let mut body = body.to_vec();
+    let mut body = std::borrow::Cow::Borrowed(body);
     for coding in codings.rsplit(',').map(str::trim) {
-        let mut decoded = Vec::new();
-        let read = if coding.eq_ignore_ascii_case("gzip") || coding.eq_ignore_ascii_case("x-gzip") {
-            read_capped(
-                flate2::read::MultiGzDecoder::new(&body[..]),
-                limit,
-                &mut decoded,
-            )?
-        } else if coding.eq_ignore_ascii_case("br") {
-            read_capped(
-                brotli_decompressor::Decompressor::new(&body[..], 4096),
-                limit,
-                &mut decoded,
-            )?
-        } else if coding.is_empty() || coding.eq_ignore_ascii_case("identity") {
-            continue;
-        } else {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!("unsupported Content-Encoding {:?}", coding),
-            ));
-        };
-        if read as u64 > limit {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!("decoded body exceeds {} bytes", limit),
-            ));
+        if let Some(decoded) = decode_stage(coding, &body, limit)? {
+            if decoded.len() as u64 > limit {
+                return Err(invalid_data(format!(
+                    "decoded body exceeds {} bytes",
+                    limit
+                )));
+            }
+            body = std::borrow::Cow::Owned(decoded);
         }
-        body = decoded;
     }
-    Ok(body)
+    Ok(body.into_owned())
 }
 
-/// Read `reader` into `out`, stopping one byte past `limit` (which tells a
-/// body of exactly `limit` from more), so a decompression bomb is never
-/// inflated past it.
-fn read_capped(
-    reader: impl std::io::Read,
-    limit: u64,
-    out: &mut Vec<u8>,
-) -> std::io::Result<usize> {
+/// Undo one coding, reading at most `limit + 1` decoded bytes (one past
+/// `limit` tells a body of exactly `limit` from more, and a decompression
+/// bomb is never inflated further). `None` for `identity`.
+fn decode_stage(coding: &str, input: &[u8], limit: u64) -> std::io::Result<Option<Vec<u8>>> {
     use std::io::Read;
-    reader.take(limit + 1).read_to_end(out)
+    if coding.eq_ignore_ascii_case("gzip") || coding.eq_ignore_ascii_case("x-gzip") {
+        let mut out = Vec::new();
+        flate2::read::MultiGzDecoder::new(input)
+            .take(limit + 1)
+            .read_to_end(&mut out)?;
+        Ok(Some(out))
+    } else if coding.eq_ignore_ascii_case("br") {
+        decode_br(input, limit).map(Some)
+    } else if coding.is_empty() || coding.eq_ignore_ascii_case("identity") {
+        Ok(None)
+    } else {
+        Err(invalid_data(format!(
+            "unsupported Content-Encoding {:?}",
+            coding
+        )))
+    }
+}
+
+/// Decode one complete br stream that is the whole of `input`, up to
+/// `limit + 1` bytes. Bytes after the end of the stream, or input that
+/// ends before it, are errors (`brotli_decompressor::Decompressor` can
+/// return the decoded prefix in both cases).
+fn decode_br(input: &[u8], limit: u64) -> std::io::Result<Vec<u8>> {
+    use brotli_decompressor::{BrotliDecompressStream, BrotliResult, BrotliState, StandardAlloc};
+    let cap = usize::try_from(limit.saturating_add(1)).unwrap_or(usize::MAX);
+    let mut state = BrotliState::new(
+        StandardAlloc::default(),
+        StandardAlloc::default(),
+        StandardAlloc::default(),
+    );
+    let (mut available_in, mut input_offset, mut total_out) = (input.len(), 0, 0);
+    let mut chunk = [0u8; 4096];
+    let mut out = Vec::new();
+    loop {
+        let room = chunk.len().min(cap - out.len());
+        let (mut available_out, mut output_offset) = (room, 0);
+        let result = BrotliDecompressStream(
+            &mut available_in,
+            &mut input_offset,
+            input,
+            &mut available_out,
+            &mut output_offset,
+            &mut chunk[..room],
+            &mut total_out,
+            &mut state,
+        );
+        out.extend_from_slice(&chunk[..output_offset]);
+        if out.len() >= cap {
+            // Past the limit: the caller rejects the stage, as for gzip.
+            return Ok(out);
+        }
+        match result {
+            BrotliResult::ResultSuccess if available_in == 0 => return Ok(out),
+            BrotliResult::ResultSuccess => {
+                return Err(invalid_data("bytes after the end of the br stream"))
+            }
+            BrotliResult::NeedsMoreOutput => {}
+            BrotliResult::NeedsMoreInput => return Err(invalid_data("incomplete br stream")),
+            BrotliResult::ResultFailure => return Err(invalid_data("invalid br stream")),
+        }
+    }
+}
+
+fn invalid_data(message: impl Into<String>) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, message.into())
 }
 
 impl Client {
@@ -615,11 +659,15 @@ pub(crate) fn blocking_client(timeout_ms: u64) -> Result<HttpClient, String> {
 }
 
 /// The SDK's reqwest client. Its automatic decompression is off even when
-/// the application enables reqwest's `gzip`/`brotli`/`deflate` features
+/// the application enables reqwest's `gzip`/`brotli`/`deflate`/`zstd` features
 /// (Cargo unifies them into this crate's reqwest too): [`fetch_context`]
 /// decodes the body itself, and the publish sends no `Accept-Encoding`.
 fn client_builder(timeout_ms: u64) -> reqwest::ClientBuilder {
-    let builder = HttpClient::builder().no_gzip().no_brotli().no_deflate();
+    let builder = HttpClient::builder()
+        .no_gzip()
+        .no_brotli()
+        .no_deflate()
+        .no_zstd();
     if timeout_ms == 0 {
         builder
     } else {
@@ -1120,29 +1168,9 @@ mod tests {
             );
         }
         assert_eq!(MAX_DECODED_LENGTH, 64 * 1024 * 1024);
-        // 65 MiB of zeros, about 64 KiB of gzip: refused at the real limit.
         let zeros = gzip(&vec![0u8; 65 * 1024 * 1024]);
         assert!(zeros.len() < 1024 * 1024);
         assert!(decode_body("gzip", &zeros).is_err());
-    }
-
-    #[test]
-    fn read_capped_pulls_one_byte_past_the_limit_and_no_more() {
-        struct Counting<R>(R, std::rc::Rc<std::cell::Cell<usize>>);
-        impl<R: std::io::Read> std::io::Read for Counting<R> {
-            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-                let n = self.0.read(buf)?;
-                self.1.set(self.1.get() + n);
-                Ok(n)
-            }
-        }
-        use std::io::Read;
-        let pulled = std::rc::Rc::new(std::cell::Cell::new(0));
-        let mut out = Vec::new();
-        let source = Counting(std::io::repeat(0).take(1 << 20), pulled.clone());
-        assert_eq!(read_capped(source, 1000, &mut out).unwrap(), 1001);
-        assert_eq!(out.len(), 1001);
-        assert_eq!(pulled.get(), 1001);
     }
 
     #[test]
@@ -1169,5 +1197,40 @@ mod tests {
                 codings
             );
         }
+    }
+
+    #[test]
+    fn br_rejects_trailing_bytes_and_incomplete_streams() {
+        let json = br#"{"experiments":[]}"#;
+        let stream = br(json);
+        assert_eq!(decode_body("br", &stream).unwrap(), json);
+        let trailing = [&stream[..], b"extra"].concat();
+        assert!(decode_body("br", &trailing).is_err());
+        assert!(decode_body("br", &stream[..stream.len() - 1]).is_err());
+    }
+
+    #[test]
+    fn each_codec_call_site_reads_one_byte_past_the_limit() {
+        // Incompressible bytes, so each codec has far more than the limit to
+        // give and only the bound passed at its call site stops it.
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let data: Vec<u8> = (0..200_000)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                seed as u8
+            })
+            .collect();
+        for (coding, body) in [
+            ("gzip", gzip(&data)),
+            ("x-gzip", gzip(&data)),
+            ("br", br(&data)),
+        ] {
+            let stage = decode_stage(coding, &body, 1000).unwrap().unwrap();
+            assert_eq!(stage, data[..1001], "{}", coding);
+        }
+        assert!(decode_stage("identity", b"{}", 1000).unwrap().is_none());
+        assert!(decode_stage("zstd", b"{}", 1000).is_err());
     }
 }

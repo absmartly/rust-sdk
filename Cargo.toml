@@ -23,7 +23,8 @@ regex = "1.10"
 thiserror = "1.0"
 md-5 = "0.10"
 base64 = "0.22"
-reqwest = { version = "0.12", features = ["json"] }
+# 0.12.4 adds `no_zstd`, so the SDK client can turn off every built-in decoder.
+reqwest = { version = "0.12.4", features = ["json"] }
 # Decoders for the context GET's gzip and br bodies (pure Rust). Not
 # reqwest's gzip/brotli features: those would reach the application's own
 # reqwest clients through Cargo feature unification.
@@ -43,4 +44,4 @@ brotli = "9"
 # these into the SDK's reqwest in test builds, so the tests check that the
 # SDK's client keeps its own decoding (and sends no Accept-Encoding on the
 # publish) either way.
-reqwest = { version = "0.12", features = ["gzip", "brotli", "deflate"] }
+reqwest = { version = "0.12", features = ["gzip", "brotli", "deflate", "zstd"] }

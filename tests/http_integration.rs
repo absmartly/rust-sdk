@@ -610,8 +610,6 @@ async fn context_fetch_and_refresh_request_and_decode_gzip_and_br() {
     }
 }
 
-/// A gzip body (a server that does not do br) is decoded on create and on
-/// refresh.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn gzip_context_bodies_are_decoded() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -639,8 +637,6 @@ async fn gzip_context_bodies_are_decoded() {
     assert_eq!(context.experiments().unwrap(), ["exp_refreshed"]);
 }
 
-/// A response without Content-Encoding still loads: every other test here
-/// answers with a plain body, and this one pins it next to the encoded cases.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn context_bodies_without_content_encoding_still_load() {
     let (base, log) = start_mock_server_with_body(named_experiment_body("exp_plain")).await;
@@ -706,8 +702,7 @@ async fn undecodable_context_body_fails_with_http_error() {
     }
 }
 
-/// A plain JSON body whose Content-Encoding does not apply (unsupported, or
-/// mislabelled) is parsed as is, and loads as it did in 0.3.0.
+/// A plain body under an unsupported or wrong label is parsed as received.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn plain_context_body_with_an_undecodable_label_still_loads() {
     for coding in ["deflate", "gzip", "br"] {
@@ -791,4 +786,42 @@ async fn multi_member_gzip_context_body_is_decoded() {
         .await
         .unwrap();
     assert_eq!(context.experiments().unwrap(), ["exp_members"]);
+}
+
+/// A br stream followed by extra bytes is not a valid body: the SDK does not
+/// use the decoded prefix, and parses the raw bytes, which are not JSON.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn br_context_body_with_trailing_bytes_fails_with_http_error() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        read_full_request(&mut stream).await;
+        let mut body = brotli_encode(br#"{"experiments":[]}"#);
+        body.extend_from_slice(b"extra");
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: br\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        stream.write_all(head.as_bytes()).await.unwrap();
+        stream.write_all(&body).await.unwrap();
+    });
+    let sdk = Client::builder()
+        .endpoint(&base)
+        .api_key("k")
+        .application("www")
+        .environment("production")
+        .retries(0)
+        .build()
+        .unwrap();
+    let error = sdk
+        .create_context([("session_id", "u1")], None)
+        .await
+        .err()
+        .expect("a br body with trailing bytes fails the context");
+    assert!(
+        matches!(error, absmartly::Error::HttpError(ref e) if e.is_decode()),
+        "{:?}",
+        error
+    );
 }
