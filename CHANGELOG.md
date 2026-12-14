@@ -16,26 +16,31 @@ and there are no public API changes.
 
 ### Changed
 
-- The context `GET` sends `Accept-Encoding: gzip, br`. This matches the
-  JavaScript SDK, whose `fetch` asks for gzip (and for br over https).
-- The SDK decodes gzip and Brotli itself, even when an application enables
-  those reqwest features. In that case the publish `PUT` no longer advertises
-  those two codings automatically; its response body is not read. Other
-  reqwest codecs, including downstream-enabled deflate and zstd, retain
-  their previous automatic behavior. The context GET still advertises
-  only gzip and br.
+- The context `GET` sends `Accept-Encoding: gzip, br`. This adds gzip and
+  Brotli decoding, not identical negotiation to JavaScript on every transport.
+  The default `X-Agent` is now `absmartly-rust-sdk/0.3.1`.
+- If an application enables reqwest's `gzip` feature, reqwest still handles
+  its recognized gzip responses before the SDK sees them. This preserves
+  0.3.0's gzip errors and acceptance of large responses, but also retains
+  reqwest's multi-member gzip limitation. The SDK's gzip decoder and size
+  limit do not apply to responses already handled by reqwest. Changing this
+  downstream behavior is deferred to v2.0.
+- The SDK handles Brotli itself to validate the entire stream, so if an
+  application enables reqwest's `brotli` feature, the publish `PUT` no
+  longer advertises br automatically. Its response body is not read.
+  Downstream-enabled gzip, deflate and zstd retain their reqwest defaults.
 
 ### Fixed
 
 - A context response with `Content-Encoding: gzip` (from a server or proxy
   that compressed it unasked) failed context creation with
   `HttpError` (`error decoding response body`). gzip (`x-gzip`) and br
-  bodies are now decoded. The body is parsed as received, as in 0.3.0,
-  when it:
+  bodies are now decoded. On the SDK decoding path, the body is parsed as
+  received when it:
   - cannot be decoded as labelled;
   - is a br stream with bytes after it, or one that ends early;
   - has a coding that neither the SDK nor reqwest decoded;
-  - would decode to more than 64 MB, the Java SDK's limit.
+  - would decode to more than 64 MiB per stage, the Java SDK’s limit.
 
   Such a body loads if it is plain JSON, and otherwise fails with that same
   error.

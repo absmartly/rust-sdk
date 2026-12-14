@@ -15,6 +15,41 @@ use absmartly::{Client, ContextOptions};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
+struct BodyAllocationCounter;
+
+thread_local! {
+    // Only track allocations at least as large as the test's response body.
+    static BODY_ALLOCATIONS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((usize::MAX, 0)) };
+}
+
+fn count_body_allocation(size: usize) {
+    let _ = BODY_ALLOCATIONS.try_with(|count| {
+        let (minimum, total) = count.get();
+        if size >= minimum {
+            count.set((minimum, total + 1));
+        }
+    });
+}
+
+unsafe impl std::alloc::GlobalAlloc for BodyAllocationCounter {
+    unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+        count_body_allocation(layout.size());
+        std::alloc::System.alloc(layout)
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
+        std::alloc::System.dealloc(ptr, layout);
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: std::alloc::Layout, size: usize) -> *mut u8 {
+        count_body_allocation(size);
+        std::alloc::System.realloc(ptr, layout, size)
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: BodyAllocationCounter = BodyAllocationCounter;
+
 /// A single request captured by the mock server.
 #[derive(Debug, Default, Clone)]
 struct Captured {
@@ -495,7 +530,7 @@ async fn configured_application_version_is_sent_on_every_request() {
             let expected = if request.method == "GET" {
                 Some("gzip, br")
             } else {
-                Some("deflate")
+                Some("gzip,deflate")
             };
             assert_eq!(request.header("Accept-Encoding"), expected);
         }
@@ -703,7 +738,7 @@ async fn undecodable_context_body_fails_with_http_error() {
 /// A plain body under an unsupported or wrong label is parsed as received.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn plain_context_body_with_an_undecodable_label_still_loads() {
-    for coding in ["unknown", "gzip", "br"] {
+    for coding in ["unknown", "br"] {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move {
@@ -737,11 +772,11 @@ async fn content_encoding_over_several_header_lines_is_decoded() {
     tokio::spawn(async move {
         let (mut stream, _) = listener.accept().await.unwrap();
         read_full_request(&mut stream).await;
-        let encoded = brotli_encode(&gzip_encode(
+        let encoded = gzip_encode(&brotli_encode(
             named_experiment_body("exp_stacked").as_bytes(),
         ));
         let head = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\nContent-Encoding: br\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: br\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             encoded.len()
         );
         stream.write_all(head.as_bytes()).await.unwrap();
@@ -755,7 +790,7 @@ async fn content_encoding_over_several_header_lines_is_decoded() {
     assert_eq!(context.experiments().unwrap(), ["exp_stacked"]);
 }
 
-/// Decode both gzip members even when a downstream app enables reqwest gzip.
+/// x-gzip goes through the SDK decoder, including when reqwest gzip is enabled.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn multi_member_gzip_context_body_is_decoded() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -767,7 +802,7 @@ async fn multi_member_gzip_context_body_is_decoded() {
         let (first, second) = body.as_bytes().split_at(body.len() / 2);
         let (first, second) = (gzip_encode(first), gzip_encode(second));
         let head = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: x-gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             first.len() + second.len()
         );
         stream.write_all(head.as_bytes()).await.unwrap();
@@ -850,4 +885,56 @@ async fn downstream_enabled_deflate_still_decodes_context_bodies() {
         .await
         .unwrap();
     assert_eq!(context.experiments().unwrap(), ["exp_deflate"]);
+}
+
+#[tokio::test]
+async fn create_context_or_failed_uses_negotiated_brotli() {
+    let (base, log) = start_negotiating_server(vec![named_experiment_body("exp_br")]).await;
+    let sdk = Client::new(&base, "k", "www", "production").unwrap();
+    let context = sdk
+        .create_context_or_failed([("session_id", "u1")], None)
+        .await;
+    assert!(context.is_ready() && !context.is_failed());
+    assert_eq!(context.experiments().unwrap(), ["exp_br"]);
+    assert_eq!(log.lock().unwrap()[0].1, "br");
+}
+
+#[tokio::test]
+async fn plain_context_fetch_does_not_copy_the_body() {
+    // Serve on a different runtime so the test only counts client allocations.
+    // Trailing whitespace makes the body large without allocating JSON values.
+    let mut body = named_experiment_body("exp_plain").into_bytes();
+    let size = 1024 * 1024;
+    body.resize(size, b' ');
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        use std::io::{BufRead, Write};
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut reader = std::io::BufReader::new(&stream);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+            if line == "\r\n" {
+                break;
+            }
+        }
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Length: {size}\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        stream.write_all(&body).unwrap();
+    });
+    let sdk = Client::new(&base, "k", "www", "production").unwrap();
+    BODY_ALLOCATIONS.with(|count| count.set((size, 0)));
+    let result = sdk.create_context([("session_id", "u1")], None).await;
+    let (_, allocations) = BODY_ALLOCATIONS.with(|count| count.replace((usize::MAX, 0)));
+    server.join().unwrap();
+    assert_eq!(result.unwrap().experiments().unwrap(), ["exp_plain"]);
+    assert_eq!(
+        allocations, 1,
+        "only reqwest's collected body should allocate at this size"
+    );
 }

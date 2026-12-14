@@ -327,9 +327,9 @@ const CONTEXT_ACCEPT_ENCODING: &str = "gzip, br";
 /// `GET {endpoint}/context`, with the JS SDK client's headers and retries,
 /// asking for a gzip or br body ([`CONTEXT_ACCEPT_ENCODING`]).
 ///
-/// The body is decoded here rather than by reqwest's `gzip`/`brotli`
-/// features: Cargo unifies features, so enabling them would also change
-/// every reqwest client of an application that uses this crate.
+/// Decode codings that reqwest has not already handled. Enabling reqwest
+/// codecs here would also affect the application's clients through Cargo
+/// feature unification.
 pub(crate) async fn fetch_context(
     client: &HttpClient,
     config: &Config,
@@ -658,10 +658,10 @@ pub(crate) fn blocking_client(timeout_ms: u64) -> Result<HttpClient, String> {
         .map_err(|e| format!("Failed to build HTTP client: {}", e))
 }
 
-/// Keep gzip and Brotli on the SDK's decoding path even when another crate
-/// enables those reqwest features. Other reqwest codecs retain their defaults.
+// Keep Brotli on the SDK path for strict stream validation. Downstream
+// reqwest gzip must retain its released decoder and error behavior.
 fn client_builder(timeout_ms: u64) -> reqwest::ClientBuilder {
-    let builder = HttpClient::builder().no_gzip().no_brotli();
+    let builder = HttpClient::builder().no_brotli();
     if timeout_ms == 0 {
         builder
     } else {

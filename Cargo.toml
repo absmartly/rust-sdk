@@ -41,5 +41,5 @@ tokio = { version = "1.0", features = ["full", "test-util"] }
 brotli = "9"
 # As an application that enables reqwest's decoders would: Cargo unifies
 # these into the SDK's reqwest in test builds, so the tests check that the
-# SDK owns gzip and Brotli decoding without disabling downstream deflate.
+# SDK preserves downstream gzip and deflate while validating Brotli itself.
 reqwest = { version = "0.12", features = ["gzip", "brotli", "deflate"] }
