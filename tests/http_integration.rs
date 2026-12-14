@@ -526,12 +526,7 @@ async fn configured_application_version_is_sent_on_every_request() {
                 request.method,
                 configured
             );
-            // The dev dependency enables deflate just as a downstream app can.
-            let expected = if request.method == "GET" {
-                Some("gzip, br")
-            } else {
-                Some("gzip,deflate")
-            };
+            let expected = (request.method == "GET").then_some("gzip, br");
             assert_eq!(request.header("Accept-Encoding"), expected);
         }
     }
@@ -650,7 +645,11 @@ async fn gzip_context_bodies_are_decoded() {
     tokio::spawn(async move {
         for name in ["exp_created", "exp_refreshed"] {
             let (mut stream, _) = listener.accept().await.unwrap();
-            read_full_request(&mut stream).await;
+            let request = read_full_request(&mut stream).await;
+            assert_eq!(
+                parse_request(&request).header("Accept-Encoding"),
+                Some("gzip, br")
+            );
             let encoded = gzip_encode(named_experiment_body(name).as_bytes());
             let head = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -790,7 +789,7 @@ async fn content_encoding_over_several_header_lines_is_decoded() {
     assert_eq!(context.experiments().unwrap(), ["exp_stacked"]);
 }
 
-/// x-gzip goes through the SDK decoder, including when reqwest gzip is enabled.
+/// The SDK decoder accepts both members of a gzip response.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn multi_member_gzip_context_body_is_decoded() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -802,7 +801,7 @@ async fn multi_member_gzip_context_body_is_decoded() {
         let (first, second) = body.as_bytes().split_at(body.len() / 2);
         let (first, second) = (gzip_encode(first), gzip_encode(second));
         let head = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: x-gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             first.len() + second.len()
         );
         stream.write_all(head.as_bytes()).await.unwrap();
@@ -856,38 +855,6 @@ async fn br_context_body_with_trailing_bytes_fails_with_http_error() {
 }
 
 #[tokio::test]
-async fn downstream_enabled_deflate_still_decodes_context_bodies() {
-    use std::io::Write;
-    let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
-    encoder
-        .write_all(named_experiment_body("exp_deflate").as_bytes())
-        .unwrap();
-    let body = encoder.finish().unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
-    tokio::spawn(async move {
-        let (mut stream, _) = listener.accept().await.unwrap();
-        let request = read_full_request(&mut stream).await;
-        assert_eq!(
-            parse_request(&request).header("Accept-Encoding"),
-            Some("gzip, br")
-        );
-        let head = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: deflate\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            body.len()
-        );
-        stream.write_all(head.as_bytes()).await.unwrap();
-        stream.write_all(&body).await.unwrap();
-    });
-    let sdk = Client::new(&base, "k", "www", "production").unwrap();
-    let context = sdk
-        .create_context([("session_id", "u1")], None)
-        .await
-        .unwrap();
-    assert_eq!(context.experiments().unwrap(), ["exp_deflate"]);
-}
-
-#[tokio::test]
 async fn create_context_or_failed_uses_negotiated_brotli() {
     let (base, log) = start_negotiating_server(vec![named_experiment_body("exp_br")]).await;
     let sdk = Client::new(&base, "k", "www", "production").unwrap();
@@ -901,40 +868,29 @@ async fn create_context_or_failed_uses_negotiated_brotli() {
 
 #[tokio::test]
 async fn plain_context_fetch_does_not_copy_the_body() {
-    // Serve on a different runtime so the test only counts client allocations.
-    // Trailing whitespace makes the body large without allocating JSON values.
-    let mut body = named_experiment_body("exp_plain").into_bytes();
-    let size = 1024 * 1024;
-    body.resize(size, b' ');
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
-    let server = std::thread::spawn(move || {
-        use std::io::{BufRead, Write};
-        let (mut stream, _) = listener.accept().unwrap();
-        let mut reader = std::io::BufReader::new(&stream);
-        let mut line = String::new();
-        loop {
-            line.clear();
-            assert_ne!(reader.read_line(&mut line).unwrap(), 0);
-            if line == "\r\n" {
-                break;
-            }
-        }
-        write!(
-            stream,
-            "HTTP/1.1 200 OK\r\nContent-Length: {size}\r\nConnection: close\r\n\r\n"
-        )
-        .unwrap();
-        stream.write_all(&body).unwrap();
-    });
-    let sdk = Client::new(&base, "k", "www", "production").unwrap();
-    BODY_ALLOCATIONS.with(|count| count.set((size, 0)));
-    let result = sdk.create_context([("session_id", "u1")], None).await;
-    let (_, allocations) = BODY_ALLOCATIONS.with(|count| count.replace((usize::MAX, 0)));
-    server.join().unwrap();
-    assert_eq!(result.unwrap().experiments().unwrap(), ["exp_plain"]);
-    assert_eq!(
-        allocations, 1,
-        "only reqwest's collected body should allocate at this size"
-    );
+    for encoding in ["", "Content-Encoding: identity\r\n"] {
+        // Prebuild the fixture. The server task does not allocate a body-sized buffer.
+        let size = 1024 * 1024;
+        let mut body = named_experiment_body("exp_plain").into_bytes();
+        body.resize(size, b' ');
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            read_full_request(&mut stream).await;
+            let head = format!(
+                "HTTP/1.1 200 OK\r\n{encoding}Content-Length: {size}\r\nConnection: close\r\n\r\n"
+            );
+            stream.write_all(head.as_bytes()).await.unwrap();
+            stream.write_all(&body).await.unwrap();
+        });
+        let sdk = Client::new(&base, "k", "www", "production").unwrap();
+        BODY_ALLOCATIONS.with(|count| count.set((size, 0)));
+        let result = sdk.create_context([("session_id", "u1")], None).await;
+        let (_, allocations) = BODY_ALLOCATIONS.with(|count| count.replace((usize::MAX, 0)));
+        server.abort();
+        let _ = server.await;
+        assert_eq!(result.unwrap().experiments().unwrap(), ["exp_plain"]);
+        assert_eq!(allocations, 1, "extra body allocation with {encoding:?}");
+    }
 }

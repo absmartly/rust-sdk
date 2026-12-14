@@ -19,16 +19,18 @@ and there are no public API changes.
 - The context `GET` sends `Accept-Encoding: gzip, br`. This adds gzip and
   Brotli decoding, not identical negotiation to JavaScript on every transport.
   The default `X-Agent` is now `absmartly-rust-sdk/0.3.1`.
-- If an application enables reqwest's `gzip` feature, reqwest still handles
-  its recognized gzip responses before the SDK sees them. This preserves
-  0.3.0's gzip errors and acceptance of large responses, but also retains
-  reqwest's multi-member gzip limitation. The SDK's gzip decoder and size
-  limit do not apply to responses already handled by reqwest. Changing this
-  downstream behavior is deferred to v2.0.
-- The SDK handles Brotli itself to validate the entire stream, so if an
-  application enables reqwest's `brotli` feature, the publish `PUT` no
-  longer advertises br automatically. Its response body is not read.
-  Downstream-enabled gzip, deflate and zstd retain their reqwest defaults.
+- Downstream-enabled reqwest decoders and publish `PUT` negotiation retain
+  their defaults. On the context `GET`, the explicit header replaces
+  reqwest's automatic list, so it no longer advertises downstream-enabled
+  deflate or zstd. A server requiring one of those codings may reject the
+  request, even though reqwest can still decode it if served.
+- Responses decoded by reqwest retain reqwest's behavior, including its
+  gzip errors, multi-member gzip limitation, and acceptance of large gzip
+  or Brotli responses. The SDK's strict validation and 64 MiB stage limit
+  apply only to its own decoding path. With downstream decoders enabled,
+  reqwest may consume a coding and remove the entire `Content-Encoding`
+  header before the SDK sees it; split-header stacks are not guaranteed
+  in those builds, including on reqwest 0.12.0.
 
 ### Fixed
 

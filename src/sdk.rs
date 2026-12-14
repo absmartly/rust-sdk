@@ -354,7 +354,8 @@ pub(crate) async fn fetch_context(
     }
     let body = resp.bytes().await?;
     let body = match decode_body(&codings, &body) {
-        Ok(decoded) => decoded.into(),
+        Ok(Some(decoded)) => decoded.into(),
+        Ok(None) => body,
         Err(e) => {
             warn!("Could not decode the {} context body: {}", codings, e);
             body
@@ -375,11 +376,11 @@ const MAX_DECODED_LENGTH: u64 = 64 * 1024 * 1024;
 /// last first). `identity` is a no-op; any other coding than gzip
 /// (`x-gzip`) and br, a malformed stage, or a stage over
 /// [`MAX_DECODED_LENGTH`] is an error.
-fn decode_body(codings: &str, body: &[u8]) -> std::io::Result<Vec<u8>> {
+fn decode_body(codings: &str, body: &[u8]) -> std::io::Result<Option<Vec<u8>>> {
     decode_body_limited(codings, body, MAX_DECODED_LENGTH)
 }
 
-fn decode_body_limited(codings: &str, body: &[u8], limit: u64) -> std::io::Result<Vec<u8>> {
+fn decode_body_limited(codings: &str, body: &[u8], limit: u64) -> std::io::Result<Option<Vec<u8>>> {
     let mut body = std::borrow::Cow::Borrowed(body);
     for coding in codings.rsplit(',').map(str::trim) {
         if let Some(decoded) = decode_stage(coding, &body, limit)? {
@@ -392,7 +393,10 @@ fn decode_body_limited(codings: &str, body: &[u8], limit: u64) -> std::io::Resul
             body = std::borrow::Cow::Owned(decoded);
         }
     }
-    Ok(body.into_owned())
+    Ok(match body {
+        std::borrow::Cow::Owned(decoded) => Some(decoded),
+        std::borrow::Cow::Borrowed(_) => None,
+    })
 }
 
 /// Undo one coding, reading at most `limit + 1` decoded bytes (one past
@@ -425,7 +429,7 @@ fn decode_stage(coding: &str, input: &[u8], limit: u64) -> std::io::Result<Optio
 fn decode_br(input: &[u8], limit: u64) -> std::io::Result<Vec<u8>> {
     use brotli_decompressor::{BrotliDecompressStream, BrotliResult, BrotliState, StandardAlloc};
     let cap = usize::try_from(limit.saturating_add(1)).unwrap_or(usize::MAX);
-    let mut state = BrotliState::new(
+    let mut state = BrotliState::new_strict(
         StandardAlloc::default(),
         StandardAlloc::default(),
         StandardAlloc::default(),
@@ -658,10 +662,8 @@ pub(crate) fn blocking_client(timeout_ms: u64) -> Result<HttpClient, String> {
         .map_err(|e| format!("Failed to build HTTP client: {}", e))
 }
 
-// Keep Brotli on the SDK path for strict stream validation. Downstream
-// reqwest gzip must retain its released decoder and error behavior.
 fn client_builder(timeout_ms: u64) -> reqwest::ClientBuilder {
-    let builder = HttpClient::builder().no_brotli();
+    let builder = HttpClient::builder();
     if timeout_ms == 0 {
         builder
     } else {
@@ -1122,7 +1124,15 @@ mod tests {
             // Two gzip members joined, as RFC 1952 allows.
             ("gzip", [gzip(&json[..9]), gzip(&json[9..])].concat()),
         ] {
-            assert_eq!(decode_body(codings, &body).unwrap(), json, "{:?}", codings);
+            assert_eq!(
+                decode_body(codings, &body)
+                    .unwrap()
+                    .as_deref()
+                    .unwrap_or(&body),
+                json,
+                "{:?}",
+                codings
+            );
         }
     }
 
@@ -1148,7 +1158,7 @@ mod tests {
         // The limit applies to each decoded stage, as in the Java SDK.
         for (codings, body) in [("gzip", gzip(json)), ("br", br(json))] {
             assert_eq!(
-                decode_body_limited(codings, &body, exact).unwrap(),
+                decode_body_limited(codings, &body, exact).unwrap().unwrap(),
                 json,
                 "{:?}",
                 codings
@@ -1197,10 +1207,23 @@ mod tests {
     fn br_rejects_trailing_bytes_and_incomplete_streams() {
         let json = br#"{"experiments":[]}"#;
         let stream = br(json);
-        assert_eq!(decode_body("br", &stream).unwrap(), json);
+        assert_eq!(decode_body("br", &stream).unwrap().unwrap(), json);
         let trailing = [&stream[..], b"extra"].concat();
         assert!(decode_body("br", &trailing).is_err());
         assert!(decode_body("br", &stream[..stream.len() - 1]).is_err());
+    }
+
+    #[test]
+    fn br_rejects_the_nonstandard_large_window_extension() {
+        let input = br#"{"experiments":[]}"#;
+        let params = brotli::enc::BrotliEncoderParams {
+            large_window: true,
+            lgwin: 25,
+            ..Default::default()
+        };
+        let mut encoded = Vec::new();
+        brotli::BrotliCompress(&mut &input[..], &mut encoded, &params).unwrap();
+        assert!(decode_body("br", &encoded).is_err());
     }
 
     #[test]

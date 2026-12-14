@@ -1,0 +1,12 @@
+[package]
+name = "rust-sdk-downstream-codecs-test"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+absmartly-sdk = { path = "../.." }
+reqwest = { version = "0.12", features = ["gzip", "brotli", "deflate"] }
+tokio = { version = "1", features = ["rt", "macros", "net", "io-util"] }
+flate2 = "1.0.12"
+brotli = "9"
