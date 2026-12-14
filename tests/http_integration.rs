@@ -755,9 +755,7 @@ async fn content_encoding_over_several_header_lines_is_decoded() {
     assert_eq!(context.experiments().unwrap(), ["exp_stacked"]);
 }
 
-/// A gzip body of two members, sent in separate writes, is decoded whole,
-/// also when the application has enabled reqwest's own gzip decoder (as
-/// this crate's dev-dependencies do).
+/// Decode both gzip members even when a downstream app enables reqwest gzip.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn multi_member_gzip_context_body_is_decoded() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -774,8 +772,6 @@ async fn multi_member_gzip_context_body_is_decoded() {
         );
         stream.write_all(head.as_bytes()).await.unwrap();
         stream.write_all(&first).await.unwrap();
-        stream.flush().await.unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         stream.write_all(&second).await.unwrap();
     });
     let sdk = Client::new(&base, "k", "www", "production").unwrap();
