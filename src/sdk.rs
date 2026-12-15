@@ -418,15 +418,22 @@ pub(crate) async fn fetch_compressed_context(
         .await?)
 }
 
-/// No JSON value deserializes into this, so reqwest reports the value as
-/// a body it cannot decode.
-#[derive(serde::Deserialize)]
-enum RejectedBody {}
+/// Fails to deserialize from any JSON value, with `.0` as the message, so
+/// reqwest reports the body as one it cannot decode.
+struct RejectedBody(std::convert::Infallible);
+
+impl<'de> serde::Deserialize<'de> for RejectedBody {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let reason = String::deserialize(deserializer)?;
+        Err(serde::de::Error::custom(reason))
+    }
+}
 
 /// The `Error::HttpError` (`is_decode()`) for a body that could not be
-/// decoded, with `reason` in its source. reqwest has no public constructor
-/// for its errors, and `Error` cannot gain a variant without breaking
-/// exhaustive matches, so the error is produced by reqwest's own decoding.
+/// decoded, with `reason` as the message of its source's source. reqwest has
+/// no public constructor for its errors, and `Error` cannot gain a variant
+/// without breaking exhaustive matches, so the error is produced by
+/// reqwest's own decoding.
 async fn rejected_body(reason: String) -> Error {
     let body = serde_json::Value::String(reason).to_string();
     match reqwest::Response::from(http::Response::new(body))
@@ -434,7 +441,7 @@ async fn rejected_body(reason: String) -> Error {
         .await
     {
         Err(e) => Error::HttpError(e),
-        Ok(never) => match never {},
+        Ok(RejectedBody(never)) => match never {},
     }
 }
 

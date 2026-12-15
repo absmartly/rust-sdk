@@ -159,6 +159,31 @@ mod tests {
         request.await.unwrap();
     }
 
+    /// On: reqwest's own gzip and Brotli decoding stays off for the context
+    /// fetch, so a body labelled with either but not compressed reaches the
+    /// SDK's strict decoder and is rejected there (reqwest would otherwise
+    /// decode it first, skipping the SDK's validation and 64 MiB cap).
+    #[tokio::test]
+    async fn on_turns_off_reqwests_gzip_and_brotli() {
+        for coding in ["gzip", "br"] {
+            let (url, request) = serve(coding, b"not compressed".to_vec()).await;
+            let error = sdk(&url, true)
+                .create_context([("user", "1")], None)
+                .await
+                .err()
+                .expect("a mislabelled body is rejected");
+            let mut chain = String::new();
+            let mut source: Option<&dyn std::error::Error> = Some(&error);
+            while let Some(err) = source {
+                chain.push_str(&err.to_string());
+                chain.push('\n');
+                source = err.source();
+            }
+            assert!(chain.contains("Content-Encoding"), "{coding}: {chain}");
+            request.await.unwrap();
+        }
+    }
+
     /// Both states: the publish PUT keeps reqwest's own negotiation.
     #[tokio::test]
     async fn publish_keeps_reqwests_negotiation() {
