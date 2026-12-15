@@ -234,18 +234,19 @@ mod tests {
         server.await.unwrap();
     }
 
-    /// Records the SDK's `warn` log lines, for the decode-failure test.
+    /// Records every log line with its level, for the decode-failure test.
     struct Captured;
-    static LINES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    static LINES: std::sync::Mutex<Vec<(log::Level, String)>> = std::sync::Mutex::new(Vec::new());
 
     impl log::Log for Captured {
-        fn enabled(&self, metadata: &log::Metadata) -> bool {
-            metadata.level() <= log::Level::Warn
+        fn enabled(&self, _: &log::Metadata) -> bool {
+            true
         }
         fn log(&self, record: &log::Record) {
-            if self.enabled(record.metadata()) {
-                LINES.lock().unwrap().push(record.args().to_string());
-            }
+            LINES
+                .lock()
+                .unwrap()
+                .push((record.level(), record.args().to_string()));
         }
         fn flush(&self) {}
     }
@@ -256,7 +257,7 @@ mod tests {
     async fn on_logs_a_rejected_coding() {
         static LOGGER: Captured = Captured;
         let _ = log::set_logger(&LOGGER);
-        log::set_max_level(log::LevelFilter::Warn);
+        log::set_max_level(log::LevelFilter::Trace);
         let (url, request) = serve("zstd", b"not zstd".to_vec()).await;
         assert!(sdk(&url, true)
             .create_context([("user", "1")], None)
@@ -264,13 +265,15 @@ mod tests {
             .is_err());
         request.await.unwrap();
         let lines = LINES.lock().unwrap();
-        assert!(
-            lines
-                .iter()
-                .any(|line| line.contains("Content-Encoding \"zstd\"")
-                    && line.contains("unsupported Content-Encoding")),
-            "{lines:?}"
-        );
+        let rejected: Vec<_> = lines
+            .iter()
+            .filter(|(_, line)| {
+                line.contains("Content-Encoding \"zstd\"")
+                    && line.contains("unsupported Content-Encoding")
+            })
+            .collect();
+        assert_eq!(rejected.len(), 1, "{lines:?}");
+        assert_eq!(rejected[0].0, log::Level::Warn, "{lines:?}");
     }
 
     /// Both states: the publish PUT keeps reqwest's own negotiation.

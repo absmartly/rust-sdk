@@ -1289,19 +1289,24 @@ mod tests {
         assert!(decode_body("gzip", &zeros).is_err());
     }
 
-    #[test]
-    fn each_coding_stops_reading_at_the_limit() {
-        // Incompressible bytes, so the encoded body is as long as the data
-        // and its damaged end lies far past the first 1001 decoded bytes.
+    /// Deterministic pseudo-random bytes (xorshift), which do not compress.
+    fn incompressible(len: usize) -> Vec<u8> {
         let mut seed = 0x2545_f491_4f6c_dd1du64;
-        let data: Vec<u8> = (0..200_000)
+        (0..len)
             .map(|_| {
                 seed ^= seed << 13;
                 seed ^= seed >> 7;
                 seed ^= seed << 17;
                 seed as u8
             })
-            .collect();
+            .collect()
+    }
+
+    #[test]
+    fn each_coding_stops_reading_at_the_limit() {
+        // Incompressible bytes, so the encoded body is as long as the data
+        // and its damaged end lies far past the first 1001 decoded bytes.
+        let data = incompressible(200_000);
         for (codings, mut body) in [("gzip", gzip(&data)), ("br", br(&data))] {
             body.truncate(body.len() - 16);
             // An uncapped read would reach the cut and fail on it instead.
@@ -1342,15 +1347,7 @@ mod tests {
     fn each_codec_call_site_reads_one_byte_past_the_limit() {
         // Incompressible bytes, so each codec has far more than the limit to
         // give and only the bound passed at its call site stops it.
-        let mut seed = 0x2545_f491_4f6c_dd1du64;
-        let data: Vec<u8> = (0..200_000)
-            .map(|_| {
-                seed ^= seed << 13;
-                seed ^= seed >> 7;
-                seed ^= seed << 17;
-                seed as u8
-            })
-            .collect();
+        let data = incompressible(200_000);
         for (coding, body) in [
             ("gzip", gzip(&data)),
             ("x-gzip", gzip(&data)),

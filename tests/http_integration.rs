@@ -1014,8 +1014,8 @@ async fn multi_member_gzip_context_body_is_decoded() {
     assert_eq!(context.experiments().unwrap(), ["exp_members"]);
 }
 
-/// A br stream followed by extra bytes is not a valid body: the SDK does not
-/// use the decoded prefix, and parses the raw bytes, which are not JSON.
+/// A br stream followed by extra bytes is not a valid body: the SDK rejects
+/// it rather than using the decoded prefix.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn br_context_body_with_trailing_bytes_fails_with_http_error() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

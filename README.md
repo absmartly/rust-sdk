@@ -69,7 +69,7 @@ let client = Client::builder()
 
 `application_version` sets the `X-Application-Version` header, as in the Java and JavaScript SDKs. The Collector reads it as a whole number, so only a value of 1 to 18 digits (surrounding whitespace is trimmed) is sent as given; anything else, such as `"2.4.1"`, is sent as `0`, which is also the value when no version is set. It is a builder option only: `Config` keeps its 0.2.0 fields, so `Client::from_config` sends `0`.
 
-`accept_compressed(true)` (off by default) asks for a gzip- or Brotli-compressed context. The context fetch then sends `Accept-Encoding: gzip, br` and the SDK decodes the response, which may decode to at most 64 MiB. That header replaces the list reqwest would send on its own, so an endpoint that serves only deflate or zstd may refuse the request; a response with another coding, or a malformed one, fails. With the option off, requests and responses are handled as in 0.3.0. It is a builder option only.
+`accept_compressed(true)` (off by default) asks for a gzip- or Brotli-compressed context. The context fetch then sends `Accept-Encoding: gzip, br` and the SDK decodes the response; each coding it decodes may produce at most 64 MiB. That header replaces the list reqwest would send on its own, so an endpoint that serves only deflate or zstd may refuse the request; a response with another coding, or a malformed one, fails. One exception: if the application enables reqwest's `zstd` feature, reqwest itself decodes a zstd response before the SDK sees it (reqwest 0.12.0 cannot turn that off), so neither the SDK's checks nor its limit apply to it. With the option off, requests and responses are handled as in 0.3.0. It is a builder option only.
 
 #### Positional Parameters
 
