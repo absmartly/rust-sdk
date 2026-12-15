@@ -59,6 +59,7 @@ pub struct ClientBuilder {
     timeout_ms: Option<u64>,
     retries: Option<u32>,
     application_version: Option<String>,
+    accept_compressed: bool,
 }
 
 impl ClientBuilder {
@@ -111,6 +112,34 @@ impl ClientBuilder {
         self
     }
 
+    /// Ask for a gzip- or Brotli-compressed context (off by default).
+    ///
+    /// When enabled, the context `GET` (on create and on refresh) sends
+    /// `Accept-Encoding: gzip, br`, and the SDK decodes the response itself:
+    ///
+    /// - The header **replaces** the list reqwest would send on its own, so an
+    ///   endpoint that serves only deflate or zstd may refuse the request.
+    /// - A compressed context may decode to at most 64 MiB per coding; a
+    ///   larger one fails. A response without `Content-Encoding` (or with
+    ///   `identity`) is read as before, without that limit.
+    /// - A response with any other coding, a malformed stream, or bytes after
+    ///   the end of a Brotli stream fails. Such failures are
+    ///   [`Error::HttpError`] with `is_decode()` true; the reason is in the
+    ///   error's source and in a `warn` log.
+    /// - The publish `PUT` is not affected.
+    ///
+    /// reqwest's own gzip, Brotli and deflate decoding is turned off for
+    /// these requests even when the application enables those reqwest
+    /// features. reqwest 0.12.0 cannot turn off zstd, so with its `zstd`
+    /// feature enabled, a zstd response the SDK did not ask for is decoded
+    /// by reqwest.
+    ///
+    /// When disabled, requests and responses are handled exactly as in 0.3.0.
+    pub fn accept_compressed(mut self, enabled: bool) -> Self {
+        self.accept_compressed = enabled;
+        self
+    }
+
     pub fn build(self) -> Result<Client, Error> {
         let endpoint = self
             .endpoint
@@ -153,12 +182,18 @@ impl ClientBuilder {
         };
 
         let client = client_builder(config.timeout_ms.unwrap_or(3000)).build()?;
+        let fetch_client = if self.accept_compressed {
+            Some(compressed_client_builder(config.timeout_ms.unwrap_or(3000)).build()?)
+        } else {
+            None
+        };
 
         let application_version =
             application_version_header(self.application_version.as_deref().unwrap_or("0"));
         Ok(Client {
             config,
             client,
+            fetch_client,
             application_version,
         })
     }
@@ -167,6 +202,8 @@ impl ClientBuilder {
 pub struct Client {
     config: Config,
     client: HttpClient,
+    /// Set by [`ClientBuilder::accept_compressed`].
+    fetch_client: Option<HttpClient>,
     /// The `X-Application-Version` header value, already validated.
     application_version: String,
 }
@@ -209,7 +246,7 @@ pub const SDK_NAME: &str = "absmartly-rust-sdk";
 /// The SDK version, the crate version from `Cargo.toml`.
 pub const SDK_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// The value sent as the `X-Agent` header: `<name>/<version>`, e.g.
-/// `absmartly-rust-sdk/0.3.0`.
+/// `absmartly-rust-sdk/1.2.3`.
 pub const SDK_AGENT: &str = concat!("absmartly-rust-sdk/", env!("CARGO_PKG_VERSION"));
 const RETRY_DELAY_MS: u64 = 50;
 
@@ -335,6 +372,177 @@ pub(crate) async fn fetch_context(
     Ok(resp.json().await?)
 }
 
+const CONTEXT_ACCEPT_ENCODING: &str = "gzip, br";
+
+/// [`fetch_context`], asking for a gzip or br body and decoding it, as
+/// [`ClientBuilder::accept_compressed`] describes. `client` must not decode
+/// gzip, br or deflate itself ([`compressed_client_builder`]).
+pub(crate) async fn fetch_compressed_context(
+    client: &HttpClient,
+    config: &Config,
+    application_version: &str,
+) -> Result<ContextData, Error> {
+    let url = context_url(config);
+    let resp = send_with_retry(config, || {
+        with_headers(client.get(&url), config, application_version)
+            .header(reqwest::header::ACCEPT_ENCODING, CONTEXT_ACCEPT_ENCODING)
+    })
+    .await?;
+    // Several header lines form one list, in order (RFC 9110 5.3).
+    let codings = resp
+        .headers()
+        .get_all(reqwest::header::CONTENT_ENCODING)
+        .iter()
+        .map(|value| String::from_utf8_lossy(value.as_bytes()).into_owned())
+        .collect::<Vec<_>>()
+        .join(", ");
+    if codings.is_empty() {
+        return Ok(resp.json().await?);
+    }
+    let body = resp.bytes().await?;
+    let body = match decode_body(&codings, &body) {
+        Ok(Some(decoded)) => decoded.into(),
+        Ok(None) => body,
+        Err(e) => {
+            let reason = format!("context body with Content-Encoding {:?}: {}", codings, e);
+            warn!("Could not decode the {}", reason);
+            return Err(rejected_body(reason).await);
+        }
+    };
+    // Through reqwest's own JSON decoding, so a body that is not context
+    // JSON fails with the same `Error::HttpError` as an unencoded one.
+    Ok(reqwest::Response::from(http::Response::new(body))
+        .json()
+        .await?)
+}
+
+/// Never deserializes: a JSON string fails with that string as the error
+/// message, so reqwest reports the body as one it cannot decode.
+struct RejectedBody(std::convert::Infallible);
+
+impl<'de> serde::Deserialize<'de> for RejectedBody {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let reason = String::deserialize(deserializer)?;
+        Err(serde::de::Error::custom(reason))
+    }
+}
+
+/// The `Error::HttpError` (`is_decode()`) for a body that could not be
+/// decoded, with `reason` as the message of its source's source. reqwest has
+/// no public constructor for its errors, and `Error` cannot gain a variant
+/// without breaking exhaustive matches, so the error is produced by
+/// reqwest's own decoding.
+async fn rejected_body(reason: String) -> Error {
+    let body = serde_json::Value::String(reason).to_string();
+    match reqwest::Response::from(http::Response::new(body))
+        .json::<RejectedBody>()
+        .await
+    {
+        Err(e) => Error::HttpError(e),
+        Ok(RejectedBody(never)) => match never {},
+    }
+}
+
+/// The Java SDK's limit.
+const MAX_DECODED_LENGTH: u64 = 64 * 1024 * 1024;
+
+/// Undo the `Content-Encoding` list `codings` (applied in order, so undone
+/// last first). `identity` is a no-op; any other coding than gzip
+/// (`x-gzip`) and br, a malformed stage, or a stage over
+/// [`MAX_DECODED_LENGTH`] is an error.
+fn decode_body(codings: &str, body: &[u8]) -> std::io::Result<Option<Vec<u8>>> {
+    decode_body_limited(codings, body, MAX_DECODED_LENGTH)
+}
+
+fn decode_body_limited(codings: &str, body: &[u8], limit: u64) -> std::io::Result<Option<Vec<u8>>> {
+    let mut body = std::borrow::Cow::Borrowed(body);
+    for coding in codings.rsplit(',').map(str::trim) {
+        if let Some(decoded) = decode_stage(coding, &body, limit)? {
+            if decoded.len() as u64 > limit {
+                return Err(invalid_data(format!(
+                    "decoded body exceeds {} bytes",
+                    limit
+                )));
+            }
+            body = std::borrow::Cow::Owned(decoded);
+        }
+    }
+    Ok(match body {
+        std::borrow::Cow::Owned(decoded) => Some(decoded),
+        std::borrow::Cow::Borrowed(_) => None,
+    })
+}
+
+/// Undo one coding, returning at most `limit + 1` decoded bytes (one past
+/// `limit` tells a body of exactly `limit` from more). `None` for `identity`.
+fn decode_stage(coding: &str, input: &[u8], limit: u64) -> std::io::Result<Option<Vec<u8>>> {
+    use std::io::Read;
+    if coding.eq_ignore_ascii_case("gzip") || coding.eq_ignore_ascii_case("x-gzip") {
+        let mut out = Vec::new();
+        flate2::read::MultiGzDecoder::new(input)
+            .take(limit + 1)
+            .read_to_end(&mut out)?;
+        Ok(Some(out))
+    } else if coding.eq_ignore_ascii_case("br") {
+        decode_br(input, limit).map(Some)
+    } else if coding.is_empty() || coding.eq_ignore_ascii_case("identity") {
+        Ok(None)
+    } else {
+        Err(invalid_data(format!(
+            "unsupported Content-Encoding {:?}",
+            coding
+        )))
+    }
+}
+
+/// Decode one complete br stream that is the whole of `input`, up to
+/// `limit + 1` bytes. Bytes after the end of the stream, or input that
+/// ends before it, are errors (`brotli_decompressor::Decompressor` can
+/// return the decoded prefix in both cases).
+fn decode_br(input: &[u8], limit: u64) -> std::io::Result<Vec<u8>> {
+    use brotli_decompressor::{BrotliDecompressStream, BrotliResult, BrotliState, StandardAlloc};
+    let cap = usize::try_from(limit.saturating_add(1)).unwrap_or(usize::MAX);
+    let mut state = BrotliState::new_strict(
+        StandardAlloc::default(),
+        StandardAlloc::default(),
+        StandardAlloc::default(),
+    );
+    let (mut available_in, mut input_offset, mut total_out) = (input.len(), 0, 0);
+    let mut chunk = [0u8; 4096];
+    let mut out = Vec::new();
+    loop {
+        let room = chunk.len().min(cap - out.len());
+        let (mut available_out, mut output_offset) = (room, 0);
+        let result = BrotliDecompressStream(
+            &mut available_in,
+            &mut input_offset,
+            input,
+            &mut available_out,
+            &mut output_offset,
+            &mut chunk[..room],
+            &mut total_out,
+            &mut state,
+        );
+        out.extend_from_slice(&chunk[..output_offset]);
+        if out.len() >= cap {
+            return Ok(out);
+        }
+        match result {
+            BrotliResult::ResultSuccess if available_in == 0 => return Ok(out),
+            BrotliResult::ResultSuccess => {
+                return Err(invalid_data("bytes after the end of the br stream"))
+            }
+            BrotliResult::NeedsMoreOutput => {}
+            BrotliResult::NeedsMoreInput => return Err(invalid_data("incomplete br stream")),
+            BrotliResult::ResultFailure => return Err(invalid_data("invalid br stream")),
+        }
+    }
+}
+
+fn invalid_data(message: impl Into<String>) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, message.into())
+}
+
 impl Client {
     pub fn builder() -> ClientBuilder {
         ClientBuilder::new()
@@ -420,7 +628,12 @@ impl Client {
     }
 
     async fn fetch_context_data(&self) -> Result<ContextData, Error> {
-        fetch_context(&self.client, &self.config, &self.application_version).await
+        match &self.fetch_client {
+            Some(client) => {
+                fetch_compressed_context(client, &self.config, &self.application_version).await
+            }
+            None => fetch_context(&self.client, &self.config, &self.application_version).await,
+        }
     }
 
     pub fn create_context_with<I, K, V>(
@@ -465,12 +678,20 @@ impl Client {
 
         let config = self.config.clone();
         let application_version = self.application_version.clone();
+        let compressed = self.fetch_client.is_some();
         context.set_data_fetcher(Box::new(move || {
             run_blocking(async {
-                let client = blocking_client(config.timeout_ms.unwrap_or(3000))?;
-                fetch_context(&client, &config, &application_version)
-                    .await
-                    .map_err(|e| format!("Refresh fetch failed: {}", e))
+                let timeout_ms = config.timeout_ms.unwrap_or(3000);
+                let fetched = if compressed {
+                    let client = compressed_client_builder(timeout_ms)
+                        .build()
+                        .map_err(|e| format!("Failed to build HTTP client: {}", e))?;
+                    fetch_compressed_context(&client, &config, &application_version).await
+                } else {
+                    let client = blocking_client(timeout_ms)?;
+                    fetch_context(&client, &config, &application_version).await
+                };
+                fetched.map_err(|e| format!("Refresh fetch failed: {}", e))
             })?
         }));
 
@@ -533,6 +754,16 @@ fn client_builder(timeout_ms: u64) -> reqwest::ClientBuilder {
     } else {
         builder.timeout(std::time::Duration::from_millis(timeout_ms))
     }
+}
+
+/// [`client_builder`] without reqwest's gzip, Brotli and deflate decoding,
+/// which an application may enable through Cargo feature unification: with
+/// [`ClientBuilder::accept_compressed`] the SDK decodes the context itself.
+fn compressed_client_builder(timeout_ms: u64) -> reqwest::ClientBuilder {
+    client_builder(timeout_ms)
+        .no_gzip()
+        .no_brotli()
+        .no_deflate()
 }
 
 /// Check units the way `Context::set_unit` does (blank or conflicting values).
@@ -956,5 +1187,171 @@ mod tests {
             .environment("")
             .build()
             .is_err());
+    }
+
+    fn gzip(bytes: &[u8]) -> Vec<u8> {
+        use std::io::Write;
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(bytes).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    fn br(bytes: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        brotli::BrotliCompress(&mut &bytes[..], &mut out, &Default::default()).unwrap();
+        out
+    }
+
+    #[test]
+    fn decode_body_undoes_gzip_and_br_in_reverse_order() {
+        let json = br#"{"experiments":[]}"#;
+        for (codings, body) in [
+            ("gzip", gzip(json)),
+            ("GZIP", gzip(json)),
+            ("x-gzip", gzip(json)),
+            ("br", br(json)),
+            (" Br ", br(json)),
+            ("identity", json.to_vec()),
+            ("", json.to_vec()),
+            ("gzip, br", br(&gzip(json))),
+            ("br,gzip", gzip(&br(json))),
+            ("identity, gzip", gzip(json)),
+            // Two gzip members joined, as RFC 1952 allows.
+            ("gzip", [gzip(&json[..9]), gzip(&json[9..])].concat()),
+        ] {
+            assert_eq!(
+                decode_body(codings, &body)
+                    .unwrap()
+                    .as_deref()
+                    .unwrap_or(&body),
+                json,
+                "{:?}",
+                codings
+            );
+        }
+    }
+
+    #[test]
+    fn gzip_with_a_reserved_header_flag_is_rejected() {
+        let json = br#"{"experiments":[]}"#;
+        for member in [0, 1] {
+            let mut members = [gzip(json), gzip(json)];
+            // FLG is the fourth header byte; bits 5-7 are reserved.
+            members[member][3] |= 0x20;
+            let body = members.concat();
+            assert!(decode_body("gzip", &body).is_err(), "member {}", member);
+        }
+    }
+
+    #[test]
+    fn decode_body_rejects_unknown_codings_and_corrupt_bodies() {
+        let json = br#"{"experiments":[]}"#;
+        for (codings, body) in [
+            ("deflate", json.to_vec()),
+            ("zstd", json.to_vec()),
+            ("gzip", json.to_vec()),
+            ("br", json.to_vec()),
+            ("br", gzip(json)),
+            ("gzip", gzip(json)[..10].to_vec()),
+        ] {
+            assert!(decode_body(codings, &body).is_err(), "{:?}", codings);
+        }
+    }
+
+    #[test]
+    fn decode_body_refuses_a_body_that_decodes_past_the_limit() {
+        let json = br#"{"experiments":[]}"#;
+        let exact = json.len() as u64;
+        // The limit applies to each decoded stage, as in the Java SDK.
+        for (codings, body) in [("gzip", gzip(json)), ("br", br(json))] {
+            assert_eq!(
+                decode_body_limited(codings, &body, exact).unwrap().unwrap(),
+                json,
+                "{:?}",
+                codings
+            );
+            let error = decode_body_limited(codings, &body, exact - 1).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                format!("decoded body exceeds {} bytes", exact - 1),
+                "{:?}",
+                codings
+            );
+        }
+        assert_eq!(MAX_DECODED_LENGTH, 64 * 1024 * 1024);
+        let zeros = gzip(&vec![0u8; 65 * 1024 * 1024]);
+        assert!(zeros.len() < 1024 * 1024);
+        assert!(decode_body("gzip", &zeros).is_err());
+    }
+
+    /// Deterministic pseudo-random bytes (xorshift), which do not compress.
+    fn incompressible(len: usize) -> Vec<u8> {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        (0..len)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                seed as u8
+            })
+            .collect()
+    }
+
+    #[test]
+    fn each_coding_stops_reading_at_the_limit() {
+        // Incompressible bytes, so the encoded body is as long as the data
+        // and its damaged end lies far past the first 1001 decoded bytes.
+        let data = incompressible(200_000);
+        for (codings, mut body) in [("gzip", gzip(&data)), ("br", br(&data))] {
+            body.truncate(body.len() - 16);
+            // An uncapped read would reach the cut and fail on it instead.
+            let error = decode_body_limited(codings, &body, 1000).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "decoded body exceeds 1000 bytes",
+                "{}",
+                codings
+            );
+        }
+    }
+
+    #[test]
+    fn br_rejects_trailing_bytes_and_incomplete_streams() {
+        let json = br#"{"experiments":[]}"#;
+        let stream = br(json);
+        assert_eq!(decode_body("br", &stream).unwrap().unwrap(), json);
+        let trailing = [&stream[..], b"extra"].concat();
+        assert!(decode_body("br", &trailing).is_err());
+        assert!(decode_body("br", &stream[..stream.len() - 1]).is_err());
+    }
+
+    #[test]
+    fn br_rejects_the_nonstandard_large_window_extension() {
+        let input = br#"{"experiments":[]}"#;
+        let params = brotli::enc::BrotliEncoderParams {
+            large_window: true,
+            lgwin: 25,
+            ..Default::default()
+        };
+        let mut encoded = Vec::new();
+        brotli::BrotliCompress(&mut &input[..], &mut encoded, &params).unwrap();
+        assert!(decode_body("br", &encoded).is_err());
+    }
+
+    #[test]
+    fn each_codec_call_site_reads_one_byte_past_the_limit() {
+        // Incompressible bytes, so each codec has far more than the limit to
+        // give and only the bound passed at its call site stops it.
+        let data = incompressible(200_000);
+        for (coding, body) in [
+            ("gzip", gzip(&data)),
+            ("x-gzip", gzip(&data)),
+            ("br", br(&data)),
+        ] {
+            let stage = decode_stage(coding, &body, 1000).unwrap().unwrap();
+            assert_eq!(stage, data[..1001], "{}", coding);
+        }
+        assert!(decode_stage("identity", b"{}", 1000).unwrap().is_none());
+        assert!(decode_stage("zstd", b"{}", 1000).is_err());
     }
 }

@@ -4,7 +4,55 @@ All notable changes to this crate are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the crate follows
 semantic versioning (under 0.x, a minor bump is a breaking release).
 
-## [Unreleased]
+## [0.3.1] - Unreleased
+
+Adds opt-in compressed context fetches. Nothing changes unless an
+application calls `ClientBuilder::accept_compressed(true)`: by default the
+SDK sends the same requests and reads responses exactly as in 0.3.0, apart
+from the version in `X-Agent`.
+
+### Added
+
+- `ClientBuilder::accept_compressed(bool)`, off by default. When on, the
+  context `GET` (on create and on refresh) sends `Accept-Encoding: gzip, br`
+  and the SDK decodes the response itself, as in the Java SDK. Who should
+  turn it on: applications whose contexts are large enough for the
+  transfer size to matter. What changes for them:
+  - The header **replaces** the list reqwest would send on its own (when
+    the application enables reqwest's `gzip`, `brotli`, `deflate` or `zstd`
+    features). An endpoint that serves only deflate or zstd may refuse the
+    request.
+  - A compressed context may decode to at most **64 MiB** per coding, the
+    Java SDK's limit; a larger one fails. A response without
+    `Content-Encoding`, or with `identity`, is read without that limit.
+  - A response with any other coding (for example deflate or zstd), a
+    malformed stream, a gzip header with reserved flags set, or bytes after
+    the end of a Brotli stream fails, rather than being parsed as received.
+  - Each such failure is `Error::HttpError` with `is_decode()` true, as for
+    any undecodable body; the reason is in the error's source and in a
+    `warn` log line.
+  - reqwest's own gzip, Brotli and deflate decoding is turned off for the
+    context `GET`. reqwest 0.12.0 cannot turn off zstd, so with reqwest's
+    `zstd` feature enabled, a zstd response the SDK did not ask for is
+    still decoded by reqwest.
+  - The publish `PUT` is unchanged.
+
+### Changed
+
+- The default `X-Agent` is now `absmartly-rust-sdk/0.3.1`.
+
+### Dependencies
+
+- `flate2` (1.0.27 or later, the first that rejects reserved gzip header
+  flags; its default backend is the pure-Rust `miniz_oxide`) decodes gzip,
+  and `brotli-decompressor` (decoder only) decodes Brotli. `http` was
+  already in the build through reqwest. All are pure Rust, with no system
+  library or C build. The minimum Rust version and the reqwest 0.12.0
+  floor are unchanged. Together they add 8 small crates to the build; they
+  are used only with `accept_compressed(true)`.
+- reqwest's own `gzip`/`brotli` features are deliberately not enabled.
+  Cargo unifies features across a build, so enabling them would also
+  change the reqwest clients of any application that uses this crate.
 
 ## [0.3.0] - 2026-12-01
 

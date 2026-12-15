@@ -15,6 +15,40 @@ use absmartly::{Client, ContextOptions};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
+struct BodyAllocationCounter;
+
+thread_local! {
+    static BODY_ALLOCATIONS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((usize::MAX, 0)) };
+}
+
+fn count_body_allocation(size: usize) {
+    let _ = BODY_ALLOCATIONS.try_with(|count| {
+        let (minimum, total) = count.get();
+        if size >= minimum {
+            count.set((minimum, total + 1));
+        }
+    });
+}
+
+unsafe impl std::alloc::GlobalAlloc for BodyAllocationCounter {
+    unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+        count_body_allocation(layout.size());
+        std::alloc::System.alloc(layout)
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
+        std::alloc::System.dealloc(ptr, layout);
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: std::alloc::Layout, size: usize) -> *mut u8 {
+        count_body_allocation(size);
+        std::alloc::System.realloc(ptr, layout, size)
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: BodyAllocationCounter = BodyAllocationCounter;
+
 /// A single request captured by the mock server.
 #[derive(Debug, Default, Clone)]
 struct Captured {
@@ -491,6 +525,564 @@ async fn configured_application_version_is_sent_on_every_request() {
                 request.method,
                 configured
             );
+            assert_eq!(request.header("Accept-Encoding"), None);
         }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn accept_compressed_sets_accept_encoding_on_context_fetches_only() {
+    let (base, log) = start_mock_server().await;
+    let sdk = compressed_sdk(&base, 5);
+    let mut context = sdk
+        .create_context([("session_id", "u1")], None)
+        .await
+        .unwrap();
+    context.treatment("exp_test").unwrap();
+    tokio::task::block_in_place(|| {
+        context.refresh().unwrap();
+        context.publish().unwrap();
+    });
+    sdk.publish(&context.get_publish_params()).await.unwrap();
+    let captured = log.lock().unwrap();
+    let sent: Vec<(&str, Option<&str>)> = captured
+        .iter()
+        .map(|c| (c.method.as_str(), c.header("Accept-Encoding")))
+        .collect();
+    assert_eq!(
+        sent,
+        [
+            ("GET", Some("gzip, br")),
+            ("GET", Some("gzip, br")),
+            ("PUT", None),
+            ("PUT", None)
+        ]
+    );
+}
+
+/// Start a server that answers each `GET /context` with the next body in
+/// `bodies` (the last one repeats), encoded as the request's Accept-Encoding
+/// allows, preferring br, then gzip, then identity, as the cross-SDK context
+/// server does. Each response's Content-Encoding is logged with its request.
+async fn start_negotiating_server(
+    bodies: Vec<String>,
+) -> (String, Arc<Mutex<Vec<(Captured, String)>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let log_clone = log.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                continue;
+            };
+            let raw = read_full_request(&mut stream).await;
+            let cap = parse_request(&raw);
+            let accepted: Vec<String> = cap
+                .header("Accept-Encoding")
+                .unwrap_or("")
+                .split(',')
+                .map(|c| c.split(';').next().unwrap().trim().to_ascii_lowercase())
+                .collect();
+            let body = {
+                let log = log_clone.lock().unwrap();
+                bodies[log.len().min(bodies.len() - 1)].clone()
+            };
+            let (coding, encoded) = if accepted.iter().any(|c| c == "br") {
+                ("br", brotli_encode(body.as_bytes()))
+            } else if accepted.iter().any(|c| c == "gzip") {
+                ("gzip", gzip_encode(body.as_bytes()))
+            } else {
+                ("identity", body.into_bytes())
+            };
+            log_clone.lock().unwrap().push((cap, coding.to_string()));
+            let mut head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
+                encoded.len()
+            );
+            if coding != "identity" {
+                head.push_str(&format!("Content-Encoding: {}\r\n", coding));
+            }
+            head.push_str("\r\n");
+            let _ = stream.write_all(head.as_bytes()).await;
+            let _ = stream.write_all(&encoded).await;
+            let _ = stream.flush().await;
+        }
+    });
+    (base, log)
+}
+
+fn gzip_encode(bytes: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(bytes).unwrap();
+    encoder.finish().unwrap()
+}
+
+fn brotli_encode(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    brotli::BrotliCompress(&mut &bytes[..], &mut out, &Default::default()).unwrap();
+    out
+}
+
+/// A client with [`absmartly::ClientBuilder::accept_compressed`] enabled.
+fn compressed_sdk(base: &str, retries: u32) -> Client {
+    Client::builder()
+        .endpoint(base)
+        .api_key("k")
+        .application("www")
+        .environment("production")
+        .retries(retries)
+        .accept_compressed(true)
+        .build()
+        .unwrap()
+}
+
+fn named_experiment_body(name: &str) -> String {
+    serde_json::json!({"experiments": [{
+        "id": 1, "name": name, "unitType": "session_id", "iteration": 1,
+        "fullOnVariant": 1, "trafficSplit": [0.0, 1.0], "split": [0.5, 0.5],
+        "variants": [{"config": null}, {"config": null}]
+    }]})
+    .to_string()
+}
+
+/// Cross-SDK contextFetchCompression and contextFetchBrotli.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn context_fetch_and_refresh_request_and_decode_gzip_and_br() {
+    let (base, log) = start_negotiating_server(vec![
+        named_experiment_body("exp_created"),
+        named_experiment_body("exp_refreshed"),
+    ])
+    .await;
+    let sdk = compressed_sdk(&base, 5);
+    let mut context = sdk
+        .create_context([("session_id", "u1")], None)
+        .await
+        .unwrap();
+    assert!(context.is_ready() && !context.is_failed());
+    assert_eq!(context.experiments().unwrap(), ["exp_created"]);
+    tokio::task::block_in_place(|| context.refresh().unwrap());
+    assert_eq!(context.experiments().unwrap(), ["exp_refreshed"]);
+
+    let log = log.lock().unwrap();
+    assert_eq!(log.len(), 2);
+    for (request, served) in log.iter() {
+        assert_eq!(request.method, "GET");
+        let accept = request.header("Accept-Encoding").unwrap_or("");
+        let codings: Vec<&str> = accept.split(',').map(str::trim).collect();
+        assert!(codings.contains(&"gzip"), "Accept-Encoding: {:?}", accept);
+        assert!(codings.contains(&"br"), "Accept-Encoding: {:?}", accept);
+        assert_eq!(served, "br");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gzip_context_bodies_are_decoded() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        for name in ["exp_created", "exp_refreshed"] {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let request = read_full_request(&mut stream).await;
+            assert_eq!(
+                parse_request(&request).header("Accept-Encoding"),
+                Some("gzip, br")
+            );
+            let encoded = gzip_encode(named_experiment_body(name).as_bytes());
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                encoded.len()
+            );
+            stream.write_all(head.as_bytes()).await.unwrap();
+            stream.write_all(&encoded).await.unwrap();
+        }
+    });
+    let sdk = compressed_sdk(&base, 5);
+    let mut context = sdk
+        .create_context([("session_id", "u1")], None)
+        .await
+        .unwrap();
+    assert_eq!(context.experiments().unwrap(), ["exp_created"]);
+    tokio::task::block_in_place(|| context.refresh().unwrap());
+    assert_eq!(context.experiments().unwrap(), ["exp_refreshed"]);
+}
+
+/// Without the flag nothing is negotiated or decoded, as in 0.3.0: the
+/// negotiating server sends identity, and a gzip body it sends anyway fails
+/// the context exactly as in 0.3.0.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn without_accept_compressed_nothing_is_negotiated_or_decoded() {
+    let (base, log) = start_negotiating_server(vec![named_experiment_body("exp_plain")]).await;
+    let sdk = Client::new(&base, "k", "www", "production").unwrap();
+    let mut context = sdk
+        .create_context([("session_id", "u1")], None)
+        .await
+        .unwrap();
+    tokio::task::block_in_place(|| context.refresh().unwrap());
+    assert_eq!(context.experiments().unwrap(), ["exp_plain"]);
+    for (request, served) in log.lock().unwrap().iter() {
+        assert_eq!(request.header("Accept-Encoding"), None);
+        assert_eq!(served, "identity");
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        read_full_request(&mut stream).await;
+        let encoded = gzip_encode(named_experiment_body("exp_gzip").as_bytes());
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            encoded.len()
+        );
+        stream.write_all(head.as_bytes()).await.unwrap();
+        stream.write_all(&encoded).await.unwrap();
+    });
+    let sdk = Client::builder()
+        .endpoint(&base)
+        .api_key("k")
+        .application("www")
+        .environment("production")
+        .retries(0)
+        .build()
+        .unwrap();
+    let error = sdk
+        .create_context([("session_id", "u1")], None)
+        .await
+        .err()
+        .expect("an unrequested gzip body is not decoded");
+    assert!(
+        matches!(error, absmartly::Error::HttpError(ref e) if e.is_decode()),
+        "{:?}",
+        error
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn context_bodies_without_content_encoding_still_load() {
+    for compressed in [false, true] {
+        let (base, log) = start_mock_server_with_body(named_experiment_body("exp_plain")).await;
+        let sdk = Client::builder()
+            .endpoint(&base)
+            .api_key("k")
+            .application("www")
+            .environment("production")
+            .accept_compressed(compressed)
+            .build()
+            .unwrap();
+        let mut context = sdk
+            .create_context([("session_id", "u1")], None)
+            .await
+            .unwrap();
+        assert_eq!(context.experiments().unwrap(), ["exp_plain"]);
+        tokio::task::block_in_place(|| context.refresh().unwrap());
+        assert_eq!(context.experiments().unwrap(), ["exp_plain"]);
+        assert_eq!(log.lock().unwrap().len(), 2);
+    }
+}
+
+/// A body that cannot be decoded as its Content-Encoding says fails the
+/// context with the same `HttpError` an undecodable body gave in 0.3.0.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn undecodable_context_body_fails_with_http_error() {
+    for (compressed, coding, body) in [
+        (false, "gzip", b"not gzip".to_vec()),
+        (true, "gzip", b"not gzip".to_vec()),
+        (true, "deflate", b"not deflate".to_vec()),
+        (true, "zstd", b"not zstd".to_vec()),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            read_full_request(&mut stream).await;
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                coding,
+                body.len()
+            );
+            stream.write_all(head.as_bytes()).await.unwrap();
+            stream.write_all(&body).await.unwrap();
+        });
+        let sdk = Client::builder()
+            .endpoint(&base)
+            .api_key("k")
+            .application("www")
+            .environment("production")
+            .retries(0)
+            .accept_compressed(compressed)
+            .build()
+            .unwrap();
+        let error = sdk
+            .create_context([("session_id", "u1")], None)
+            .await
+            .err()
+            .expect("an undecodable body fails the context");
+        assert!(
+            matches!(error, absmartly::Error::HttpError(ref e) if e.is_decode()),
+            "{}: {:?}",
+            coding,
+            error
+        );
+        assert!(
+            error
+                .to_string()
+                .starts_with("HTTP request failed: error decoding response body"),
+            "{}: {}",
+            coding,
+            error
+        );
+    }
+}
+
+/// A plain JSON body under an unsupported or wrong label loads without the
+/// flag, as in 0.3.0 (reqwest ignores the label), and is rejected with it:
+/// the SDK decodes only what the label says.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plain_body_under_a_wrong_label_loads_only_without_the_flag() {
+    for compressed in [false, true] {
+        for coding in ["unknown", "br", "gzip"] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                read_full_request(&mut stream).await;
+                let body = named_experiment_body("exp_plain");
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    coding,
+                    body.len(),
+                    body
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+            });
+            let sdk = Client::builder()
+                .endpoint(&base)
+                .api_key("k")
+                .application("www")
+                .environment("production")
+                .retries(0)
+                .accept_compressed(compressed)
+                .build()
+                .unwrap();
+            let result = sdk.create_context([("session_id", "u1")], None).await;
+            if compressed {
+                let error = result.err().expect("a wrong label is rejected");
+                assert!(
+                    matches!(error, absmartly::Error::HttpError(ref e) if e.is_decode()),
+                    "{}: {:?}",
+                    coding,
+                    error
+                );
+                let source = std::error::Error::source(&error)
+                    .and_then(std::error::Error::source)
+                    .map(ToString::to_string)
+                    .unwrap_or_default();
+                assert!(
+                    source.contains("Content-Encoding"),
+                    "{}: {}",
+                    coding,
+                    source
+                );
+            } else {
+                let context = result.unwrap();
+                assert_eq!(context.experiments().unwrap(), ["exp_plain"], "{}", coding);
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn compressed_context_over_64_mib_fails() {
+    const LIMIT: usize = 64 * 1024 * 1024;
+    let mut exact = named_experiment_body("exp_large").into_bytes();
+    exact.resize(LIMIT, b' ');
+    let mut over = exact.clone();
+    over.push(b' ');
+    let (exact, over) = (gzip_encode(&exact), gzip_encode(&over));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        for body in [&exact, &over, &over] {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            read_full_request(&mut stream).await;
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(head.as_bytes()).await.unwrap();
+            stream.write_all(body).await.unwrap();
+        }
+    });
+    let sdk = Client::builder()
+        .endpoint(&base)
+        .api_key("k")
+        .application("www")
+        .environment("production")
+        .retries(0)
+        .timeout(60_000)
+        .accept_compressed(true)
+        .build()
+        .unwrap();
+    let mut context = sdk
+        .create_context([("session_id", "u1")], None)
+        .await
+        .unwrap();
+    assert_eq!(context.experiments().unwrap(), ["exp_large"]);
+    let refreshed = tokio::task::block_in_place(|| context.refresh()).unwrap_err();
+    assert!(
+        refreshed
+            .starts_with("Refresh fetch failed: HTTP request failed: error decoding response body"),
+        "{}",
+        refreshed
+    );
+    assert_eq!(context.experiments().unwrap(), ["exp_large"]);
+    let error = sdk
+        .create_context([("session_id", "u1")], None)
+        .await
+        .err()
+        .expect("over 64 MiB fails");
+    assert!(
+        matches!(error, absmartly::Error::HttpError(ref e) if e.is_decode()),
+        "{:?}",
+        error
+    );
+}
+
+/// Content-Encoding split over two header lines is one list, undone from
+/// the last coding back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn content_encoding_over_several_header_lines_is_decoded() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        read_full_request(&mut stream).await;
+        let encoded = gzip_encode(&brotli_encode(
+            named_experiment_body("exp_stacked").as_bytes(),
+        ));
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: br\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            encoded.len()
+        );
+        stream.write_all(head.as_bytes()).await.unwrap();
+        stream.write_all(&encoded).await.unwrap();
+    });
+    let sdk = compressed_sdk(&base, 5);
+    let context = sdk
+        .create_context([("session_id", "u1")], None)
+        .await
+        .unwrap();
+    assert_eq!(context.experiments().unwrap(), ["exp_stacked"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn multi_member_gzip_context_body_is_decoded() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        read_full_request(&mut stream).await;
+        let body = named_experiment_body("exp_members");
+        let (first, second) = body.as_bytes().split_at(body.len() / 2);
+        let (first, second) = (gzip_encode(first), gzip_encode(second));
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            first.len() + second.len()
+        );
+        stream.write_all(head.as_bytes()).await.unwrap();
+        stream.write_all(&first).await.unwrap();
+        stream.write_all(&second).await.unwrap();
+    });
+    let sdk = compressed_sdk(&base, 5);
+    let context = sdk
+        .create_context([("session_id", "u1")], None)
+        .await
+        .unwrap();
+    assert_eq!(context.experiments().unwrap(), ["exp_members"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn br_context_body_with_trailing_bytes_fails_with_http_error() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        read_full_request(&mut stream).await;
+        let mut body = brotli_encode(br#"{"experiments":[]}"#);
+        body.extend_from_slice(b"extra");
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: br\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        stream.write_all(head.as_bytes()).await.unwrap();
+        stream.write_all(&body).await.unwrap();
+    });
+    let sdk = compressed_sdk(&base, 0);
+    let error = sdk
+        .create_context([("session_id", "u1")], None)
+        .await
+        .err()
+        .expect("a br body with trailing bytes fails the context");
+    assert!(
+        matches!(error, absmartly::Error::HttpError(ref e) if e.is_decode()),
+        "{:?}",
+        error
+    );
+}
+
+#[tokio::test]
+async fn create_context_or_failed_uses_negotiated_brotli() {
+    let (base, log) = start_negotiating_server(vec![named_experiment_body("exp_br")]).await;
+    let sdk = compressed_sdk(&base, 5);
+    let context = sdk
+        .create_context_or_failed([("session_id", "u1")], None)
+        .await;
+    assert!(context.is_ready() && !context.is_failed());
+    assert_eq!(context.experiments().unwrap(), ["exp_br"]);
+    assert_eq!(log.lock().unwrap()[0].1, "br");
+}
+
+#[tokio::test]
+async fn plain_context_fetch_does_not_copy_the_body() {
+    for (compressed, encoding) in [
+        (false, ""),
+        (false, "Content-Encoding: identity\r\n"),
+        (true, ""),
+        (true, "Content-Encoding: identity\r\n"),
+    ] {
+        let size = 1024 * 1024;
+        let mut body = named_experiment_body("exp_plain").into_bytes();
+        body.resize(size, b' ');
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            read_full_request(&mut stream).await;
+            let head = format!(
+                "HTTP/1.1 200 OK\r\n{encoding}Content-Length: {size}\r\nConnection: close\r\n\r\n"
+            );
+            stream.write_all(head.as_bytes()).await.unwrap();
+            stream.write_all(&body).await.unwrap();
+        });
+        let sdk = Client::builder()
+            .endpoint(&base)
+            .api_key("k")
+            .application("www")
+            .environment("production")
+            .accept_compressed(compressed)
+            .build()
+            .unwrap();
+        BODY_ALLOCATIONS.with(|count| count.set((size, 0)));
+        let result = sdk.create_context([("session_id", "u1")], None).await;
+        let (_, allocations) = BODY_ALLOCATIONS.with(|count| count.replace((usize::MAX, 0)));
+        server.abort();
+        let _ = server.await;
+        assert_eq!(result.unwrap().experiments().unwrap(), ["exp_plain"]);
+        assert_eq!(
+            allocations, 1,
+            "extra body allocation with {encoding:?}, compressed {compressed}"
+        );
     }
 }

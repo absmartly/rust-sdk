@@ -43,6 +43,11 @@ jobs:
       - name: Run tests
         run: cargo test --verbose
 
+      - name: Test as a consumer with reqwest codecs enabled
+        run: cargo test --locked --manifest-path tests/downstream/Cargo.toml
+        env:
+          CARGO_TARGET_DIR: target
+
   lint:
     name: Lint
     runs-on: ubuntu-latest
