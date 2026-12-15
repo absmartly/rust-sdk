@@ -102,6 +102,42 @@ mod tests {
         }
     }
 
+    /// Off: the refresh fetch is also left to reqwest, as in 0.3.0.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn off_refresh_leaves_negotiation_and_decoding_to_reqwest() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let mut requests = Vec::new();
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(&mut stream);
+                let mut request = String::new();
+                loop {
+                    let before = request.len();
+                    assert_ne!(reader.read_line(&mut request).await.unwrap(), 0);
+                    if &request[before..] == "\r\n" {
+                        break;
+                    }
+                }
+                let body = gzip(JSON);
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                stream.write_all(head.as_bytes()).await.unwrap();
+                stream.write_all(&body).await.unwrap();
+                requests.push(request);
+            }
+            requests
+        });
+        let mut context = sdk(&url, false)
+            .create_context([("user", "1")], None)
+            .await
+            .unwrap();
+        tokio::task::block_in_place(|| context.refresh()).unwrap();
+        for request in server.await.unwrap() {
+            assert_eq!(offered(&request), ["br", "deflate", "gzip"]);
+        }
+    }
+
     /// Off: a malformed gzip body fails with reqwest's own error and cause.
     #[tokio::test]
     async fn off_keeps_reqwests_gzip_error() {
