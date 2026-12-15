@@ -65,13 +65,15 @@ mod tests {
         codings
     }
 
+    fn gzip(bytes: &[u8]) -> Vec<u8> {
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gz.write_all(bytes).unwrap();
+        gz.finish().unwrap()
+    }
+
     fn encoded(coding: &str) -> Vec<u8> {
         match coding {
-            "gzip" => {
-                let mut gz = flate2::write::GzEncoder::new(Vec::new(), Default::default());
-                gz.write_all(JSON).unwrap();
-                gz.finish().unwrap()
-            }
+            "gzip" => gzip(JSON),
             "deflate" => {
                 let mut z = flate2::write::ZlibEncoder::new(Vec::new(), Default::default());
                 z.write_all(JSON).unwrap();
@@ -182,6 +184,93 @@ mod tests {
             assert!(chain.contains("Content-Encoding"), "{coding}: {chain}");
             request.await.unwrap();
         }
+    }
+
+    /// On: the refresh fetch also decodes in the SDK, with reqwest's gzip
+    /// decoding off, so a refreshed context over 64 MiB fails the refresh
+    /// (reqwest would decode it without a cap) and the context keeps its data.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn on_refresh_applies_the_64_mib_cap() {
+        let mut large = br#"{"experiments":[{"id":1,"name":"large","unitType":"user","iteration":1,"split":[0.5,0.5],"trafficSplit":[0,1],"variants":[{},{}]}]}"#.to_vec();
+        large.resize(64 * 1024 * 1024 + 1, b' ');
+        let bodies = [gzip(JSON), gzip(&large)];
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            for body in bodies {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(&mut stream);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                stream.write_all(head.as_bytes()).await.unwrap();
+                stream.write_all(&body).await.unwrap();
+            }
+        });
+        let client = Client::builder()
+            .endpoint(&url)
+            .api_key("key")
+            .application("app")
+            .environment("env")
+            .retries(0)
+            .timeout(60_000)
+            .accept_compressed(true)
+            .build()
+            .unwrap();
+        let mut context = client.create_context([("user", "1")], None).await.unwrap();
+        assert!(context.experiments().unwrap().is_empty());
+        let refreshed = tokio::task::block_in_place(|| context.refresh());
+        assert!(
+            refreshed.is_err(),
+            "a refreshed context over 64 MiB must fail"
+        );
+        assert!(context.experiments().unwrap().is_empty());
+        server.await.unwrap();
+    }
+
+    /// Records the SDK's `warn` log lines, for the decode-failure test.
+    struct Captured;
+    static LINES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+    impl log::Log for Captured {
+        fn enabled(&self, metadata: &log::Metadata) -> bool {
+            metadata.level() <= log::Level::Warn
+        }
+        fn log(&self, record: &log::Record) {
+            if self.enabled(record.metadata()) {
+                LINES.lock().unwrap().push(record.args().to_string());
+            }
+        }
+        fn flush(&self) {}
+    }
+
+    /// On: a coding the SDK does not decode fails the context and is logged
+    /// at `warn` with the coding and the reason.
+    #[tokio::test]
+    async fn on_logs_a_rejected_coding() {
+        static LOGGER: Captured = Captured;
+        let _ = log::set_logger(&LOGGER);
+        log::set_max_level(log::LevelFilter::Warn);
+        let (url, request) = serve("zstd", b"not zstd".to_vec()).await;
+        assert!(sdk(&url, true)
+            .create_context([("user", "1")], None)
+            .await
+            .is_err());
+        request.await.unwrap();
+        let lines = LINES.lock().unwrap();
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("Content-Encoding \"zstd\"")
+                    && line.contains("unsupported Content-Encoding")),
+            "{lines:?}"
+        );
     }
 
     /// Both states: the publish PUT keeps reqwest's own negotiation.

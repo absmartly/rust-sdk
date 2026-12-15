@@ -939,6 +939,7 @@ dependencies = [
  "absmartly-sdk",
  "brotli",
  "flate2",
+ "log",
  "reqwest",
  "tokio",
 ]

@@ -43,7 +43,7 @@ from the version in `X-Agent`.
 
 ### Dependencies
 
-- `flate2` (1.0.28 or later, the first that rejects reserved gzip header
+- `flate2` (1.0.27 or later, the first that rejects reserved gzip header
   flags; its default backend is the pure-Rust `miniz_oxide`) decodes gzip,
   and `brotli-decompressor` (decoder only) decodes Brotli. `http` was
   already in the build through reqwest. All are pure Rust, with no system
