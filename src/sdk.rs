@@ -202,8 +202,7 @@ impl ClientBuilder {
 pub struct Client {
     config: Config,
     client: HttpClient,
-    /// The context `GET` client when compression is enabled
-    /// ([`ClientBuilder::accept_compressed`]); `None` fetches with `client`.
+    /// Set by [`ClientBuilder::accept_compressed`].
     fetch_client: Option<HttpClient>,
     /// The `X-Application-Version` header value, already validated.
     application_version: String,
@@ -373,7 +372,6 @@ pub(crate) async fn fetch_context(
     Ok(resp.json().await?)
 }
 
-/// The codings [`fetch_compressed_context`] asks for and decodes.
 const CONTEXT_ACCEPT_ENCODING: &str = "gzip, br";
 
 /// [`fetch_context`], asking for a gzip or br body and decoding it, as
@@ -445,8 +443,7 @@ async fn rejected_body(reason: String) -> Error {
     }
 }
 
-/// The most bytes a compressed context body may decode to, per coding, as
-/// in the Java SDK.
+/// The Java SDK's limit.
 const MAX_DECODED_LENGTH: u64 = 64 * 1024 * 1024;
 
 /// Undo the `Content-Encoding` list `codings` (applied in order, so undone
@@ -529,7 +526,6 @@ fn decode_br(input: &[u8], limit: u64) -> std::io::Result<Vec<u8>> {
         );
         out.extend_from_slice(&chunk[..output_offset]);
         if out.len() >= cap {
-            // Past the limit: the caller rejects the stage, as for gzip.
             return Ok(out);
         }
         match result {

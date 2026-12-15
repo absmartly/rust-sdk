@@ -526,14 +526,11 @@ async fn configured_application_version_is_sent_on_every_request() {
                 request.method,
                 configured
             );
-            // Compression is off by default: no header, as in 0.3.0.
             assert_eq!(request.header("Accept-Encoding"), None);
         }
     }
 }
 
-/// With compression enabled, the context fetch and the fetch-based refresh
-/// ask for gzip and br; both publish paths are sent as before.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn accept_compressed_sets_accept_encoding_on_context_fetches_only() {
     let (base, log) = start_mock_server().await;
@@ -651,10 +648,7 @@ fn named_experiment_body(name: &str) -> String {
     .to_string()
 }
 
-/// With compression enabled, the context fetch and its refresh advertise
-/// gzip and br, and the SDK decodes the br body the server then sends,
-/// including the refreshed data (cross-SDK contextFetchCompression and
-/// contextFetchBrotli).
+/// Cross-SDK contextFetchCompression and contextFetchBrotli.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn context_fetch_and_refresh_request_and_decode_gzip_and_br() {
     let (base, log) = start_negotiating_server(vec![
@@ -900,8 +894,6 @@ async fn plain_body_under_a_wrong_label_loads_only_without_the_flag() {
     }
 }
 
-/// With the flag, a compressed context may decode to 64 MiB; one byte more
-/// fails, on create and on refresh.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn compressed_context_over_64_mib_fails() {
     const LIMIT: usize = 64 * 1024 * 1024;
@@ -946,7 +938,6 @@ async fn compressed_context_over_64_mib_fails() {
         "{}",
         refreshed
     );
-    // The context keeps its data.
     assert_eq!(context.experiments().unwrap(), ["exp_large"]);
     let error = sdk
         .create_context([("session_id", "u1")], None)
@@ -1065,7 +1056,6 @@ async fn plain_context_fetch_does_not_copy_the_body() {
         (true, ""),
         (true, "Content-Encoding: identity\r\n"),
     ] {
-        // Prebuild the fixture. The server task does not allocate a body-sized buffer.
         let size = 1024 * 1024;
         let mut body = named_experiment_body("exp_plain").into_bytes();
         body.resize(size, b' ');

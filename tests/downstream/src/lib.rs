@@ -135,8 +135,6 @@ mod tests {
         request.await.unwrap();
     }
 
-    /// On: the context GET asks for gzip and br only, and the SDK decodes
-    /// them; reqwest's deflate decoding is off for that request.
     #[tokio::test]
     async fn on_owns_the_context_fetch() {
         for coding in ["gzip", "br"] {
@@ -243,16 +241,16 @@ mod tests {
             true
         }
         fn log(&self, record: &log::Record) {
+            // Poison-safe, so one failed assertion does not fail every test
+            // that logs afterwards.
             LINES
                 .lock()
-                .unwrap()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .push((record.level(), record.args().to_string()));
         }
         fn flush(&self) {}
     }
 
-    /// On: a coding the SDK does not decode fails the context and is logged
-    /// at `warn` with the coding and the reason.
     #[tokio::test]
     async fn on_logs_a_rejected_coding() {
         static LOGGER: Captured = Captured;
@@ -264,7 +262,9 @@ mod tests {
             .await
             .is_err());
         request.await.unwrap();
-        let lines = LINES.lock().unwrap();
+        let lines = LINES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let rejected: Vec<_> = lines
             .iter()
             .filter(|(_, line)| {
