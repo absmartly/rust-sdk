@@ -416,8 +416,8 @@ pub(crate) async fn fetch_compressed_context(
         .await?)
 }
 
-/// Fails to deserialize from any JSON value, with `.0` as the message, so
-/// reqwest reports the body as one it cannot decode.
+/// Never deserializes: a JSON string fails with that string as the error
+/// message, so reqwest reports the body as one it cannot decode.
 struct RejectedBody(std::convert::Infallible);
 
 impl<'de> serde::Deserialize<'de> for RejectedBody {
@@ -473,9 +473,8 @@ fn decode_body_limited(codings: &str, body: &[u8], limit: u64) -> std::io::Resul
     })
 }
 
-/// Undo one coding, reading at most `limit + 1` decoded bytes (one past
-/// `limit` tells a body of exactly `limit` from more, and a decompression
-/// bomb is never inflated further). `None` for `identity`.
+/// Undo one coding, returning at most `limit + 1` decoded bytes (one past
+/// `limit` tells a body of exactly `limit` from more). `None` for `identity`.
 fn decode_stage(coding: &str, input: &[u8], limit: u64) -> std::io::Result<Option<Vec<u8>>> {
     use std::io::Read;
     if coding.eq_ignore_ascii_case("gzip") || coding.eq_ignore_ascii_case("x-gzip") {

@@ -18,7 +18,6 @@ use tokio::net::TcpListener;
 struct BodyAllocationCounter;
 
 thread_local! {
-    // Only track allocations at least as large as the test's response body.
     static BODY_ALLOCATIONS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((usize::MAX, 0)) };
 }
 
@@ -978,7 +977,6 @@ async fn content_encoding_over_several_header_lines_is_decoded() {
     assert_eq!(context.experiments().unwrap(), ["exp_stacked"]);
 }
 
-/// The SDK decoder accepts both members of a gzip response.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn multi_member_gzip_context_body_is_decoded() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1005,8 +1003,6 @@ async fn multi_member_gzip_context_body_is_decoded() {
     assert_eq!(context.experiments().unwrap(), ["exp_members"]);
 }
 
-/// A br stream followed by extra bytes is not a valid body: the SDK rejects
-/// it rather than using the decoded prefix.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn br_context_body_with_trailing_bytes_fails_with_http_error() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

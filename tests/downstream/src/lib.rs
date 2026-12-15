@@ -16,29 +16,47 @@ mod tests {
 
     const JSON: &[u8] = b"{\"experiments\":[]}";
 
-    async fn serve(
-        coding: &'static str,
-        body: Vec<u8>,
-    ) -> (String, tokio::task::JoinHandle<String>) {
+    /// Answers one connection per `(Content-Encoding, body)` reply, in order,
+    /// and returns the request heads it read.
+    async fn serve_all(
+        replies: Vec<(&'static str, Vec<u8>)>,
+    ) -> (String, tokio::task::JoinHandle<Vec<String>>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let task = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let mut reader = BufReader::new(&mut stream);
-            let mut request = String::new();
-            loop {
-                let before = request.len();
-                assert_ne!(reader.read_line(&mut request).await.unwrap(), 0);
-                if &request[before..] == "\r\n" {
-                    break;
+            let mut requests = Vec::new();
+            for (coding, body) in replies {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(&mut stream);
+                let mut request = String::new();
+                loop {
+                    let before = request.len();
+                    assert_ne!(reader.read_line(&mut request).await.unwrap(), 0);
+                    if &request[before..] == "\r\n" {
+                        break;
+                    }
                 }
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Encoding: {coding}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                stream.write_all(head.as_bytes()).await.unwrap();
+                stream.write_all(&body).await.unwrap();
+                requests.push(request);
             }
-            let head = format!("HTTP/1.1 200 OK\r\nContent-Encoding: {coding}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
-            stream.write_all(head.as_bytes()).await.unwrap();
-            stream.write_all(&body).await.unwrap();
-            request
+            requests
         });
         (url, task)
+    }
+
+    async fn serve(
+        coding: &'static str,
+        body: Vec<u8>,
+    ) -> (
+        String,
+        impl std::future::Future<Output = Result<String, tokio::task::JoinError>>,
+    ) {
+        let (url, task) = serve_all(vec![(coding, body)]).await;
+        (url, async move {
+            task.await.map(|mut requests| requests.remove(0))
+        })
     }
 
     fn sdk(url: &str, compressed: bool) -> Client {
@@ -105,29 +123,7 @@ mod tests {
     /// Off: the refresh fetch is also left to reqwest, as in 0.3.0.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn off_refresh_leaves_negotiation_and_decoding_to_reqwest() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        let server = tokio::spawn(async move {
-            let mut requests = Vec::new();
-            for _ in 0..2 {
-                let (mut stream, _) = listener.accept().await.unwrap();
-                let mut reader = BufReader::new(&mut stream);
-                let mut request = String::new();
-                loop {
-                    let before = request.len();
-                    assert_ne!(reader.read_line(&mut request).await.unwrap(), 0);
-                    if &request[before..] == "\r\n" {
-                        break;
-                    }
-                }
-                let body = gzip(JSON);
-                let head = format!("HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
-                stream.write_all(head.as_bytes()).await.unwrap();
-                stream.write_all(&body).await.unwrap();
-                requests.push(request);
-            }
-            requests
-        });
+        let (url, server) = serve_all(vec![("gzip", gzip(JSON)), ("gzip", gzip(JSON))]).await;
         let mut context = sdk(&url, false)
             .create_context([("user", "1")], None)
             .await
@@ -227,26 +223,7 @@ mod tests {
     async fn on_refresh_applies_the_64_mib_cap() {
         let mut large = br#"{"experiments":[{"id":1,"name":"large","unitType":"user","iteration":1,"split":[0.5,0.5],"trafficSplit":[0,1],"variants":[{},{}]}]}"#.to_vec();
         large.resize(64 * 1024 * 1024 + 1, b' ');
-        let bodies = [gzip(JSON), gzip(&large)];
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        let server = tokio::spawn(async move {
-            for body in bodies {
-                let (mut stream, _) = listener.accept().await.unwrap();
-                let mut reader = BufReader::new(&mut stream);
-                let mut line = String::new();
-                loop {
-                    line.clear();
-                    assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
-                    if line == "\r\n" {
-                        break;
-                    }
-                }
-                let head = format!("HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
-                stream.write_all(head.as_bytes()).await.unwrap();
-                stream.write_all(&body).await.unwrap();
-            }
-        });
+        let (url, server) = serve_all(vec![("gzip", gzip(JSON)), ("gzip", gzip(&large))]).await;
         let client = Client::builder()
             .endpoint(&url)
             .api_key("key")
