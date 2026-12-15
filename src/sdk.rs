@@ -59,6 +59,7 @@ pub struct ClientBuilder {
     timeout_ms: Option<u64>,
     retries: Option<u32>,
     application_version: Option<String>,
+    accept_compressed: bool,
 }
 
 impl ClientBuilder {
@@ -111,6 +112,34 @@ impl ClientBuilder {
         self
     }
 
+    /// Ask for a gzip- or Brotli-compressed context (off by default).
+    ///
+    /// When enabled, the context `GET` (on create and on refresh) sends
+    /// `Accept-Encoding: gzip, br`, and the SDK decodes the response itself:
+    ///
+    /// - The header **replaces** the list reqwest would send on its own, so an
+    ///   endpoint that serves only deflate or zstd may refuse the request.
+    /// - A compressed context may decode to at most 64 MiB per coding; a
+    ///   larger one fails. A response without `Content-Encoding` (or with
+    ///   `identity`) is read as before, without that limit.
+    /// - A response with any other coding, a malformed stream, or bytes after
+    ///   the end of a Brotli stream fails. Such failures are
+    ///   [`Error::HttpError`] with `is_decode()` true; the reason is in the
+    ///   error's source and in a `warn` log.
+    /// - The publish `PUT` is not affected.
+    ///
+    /// reqwest's own gzip, Brotli and deflate decoding is turned off for
+    /// these requests even when the application enables those reqwest
+    /// features. reqwest 0.12.0 cannot turn off zstd, so with its `zstd`
+    /// feature enabled, a zstd response the SDK did not ask for is decoded
+    /// by reqwest.
+    ///
+    /// When disabled, requests and responses are handled exactly as in 0.3.0.
+    pub fn accept_compressed(mut self, enabled: bool) -> Self {
+        self.accept_compressed = enabled;
+        self
+    }
+
     pub fn build(self) -> Result<Client, Error> {
         let endpoint = self
             .endpoint
@@ -153,12 +182,18 @@ impl ClientBuilder {
         };
 
         let client = client_builder(config.timeout_ms.unwrap_or(3000)).build()?;
+        let fetch_client = if self.accept_compressed {
+            Some(compressed_client_builder(config.timeout_ms.unwrap_or(3000)).build()?)
+        } else {
+            None
+        };
 
         let application_version =
             application_version_header(self.application_version.as_deref().unwrap_or("0"));
         Ok(Client {
             config,
             client,
+            fetch_client,
             application_version,
         })
     }
@@ -167,6 +202,9 @@ impl ClientBuilder {
 pub struct Client {
     config: Config,
     client: HttpClient,
+    /// The context `GET` client when compression is enabled
+    /// ([`ClientBuilder::accept_compressed`]); `None` fetches with `client`.
+    fetch_client: Option<HttpClient>,
     /// The `X-Application-Version` header value, already validated.
     application_version: String,
 }
@@ -321,16 +359,27 @@ fn context_url(config: &Config) -> String {
     )
 }
 
-/// The codings the context fetch asks for and [`decode_body`] decodes.
+/// `GET {endpoint}/context`, with the JS SDK client's headers and retries.
+pub(crate) async fn fetch_context(
+    client: &HttpClient,
+    config: &Config,
+    application_version: &str,
+) -> Result<ContextData, Error> {
+    let url = context_url(config);
+    let resp = send_with_retry(config, || {
+        with_headers(client.get(&url), config, application_version)
+    })
+    .await?;
+    Ok(resp.json().await?)
+}
+
+/// The codings [`fetch_compressed_context`] asks for and decodes.
 const CONTEXT_ACCEPT_ENCODING: &str = "gzip, br";
 
-/// `GET {endpoint}/context`, with the JS SDK client's headers and retries,
-/// asking for a gzip or br body ([`CONTEXT_ACCEPT_ENCODING`]).
-///
-/// Decode codings that reqwest has not already handled. Enabling reqwest
-/// codecs here would also affect the application's clients through Cargo
-/// feature unification.
-pub(crate) async fn fetch_context(
+/// [`fetch_context`], asking for a gzip or br body and decoding it, as
+/// [`ClientBuilder::accept_compressed`] describes. `client` must not decode
+/// gzip, br or deflate itself ([`compressed_client_builder`]).
+pub(crate) async fn fetch_compressed_context(
     client: &HttpClient,
     config: &Config,
     application_version: &str,
@@ -357,8 +406,9 @@ pub(crate) async fn fetch_context(
         Ok(Some(decoded)) => decoded.into(),
         Ok(None) => body,
         Err(e) => {
-            warn!("Could not decode the {} context body: {}", codings, e);
-            body
+            let reason = format!("context body with Content-Encoding {:?}: {}", codings, e);
+            warn!("Could not decode the {}", reason);
+            return Err(rejected_body(reason).await);
         }
     };
     // Through reqwest's own JSON decoding, so a body that is not context
@@ -368,8 +418,28 @@ pub(crate) async fn fetch_context(
         .await?)
 }
 
-/// The most bytes a context body may decode to, as in the Java SDK: a body
-/// that would decode to more is parsed as received.
+/// No JSON value deserializes into this, so reqwest reports the value as
+/// a body it cannot decode.
+#[derive(serde::Deserialize)]
+enum RejectedBody {}
+
+/// The `Error::HttpError` (`is_decode()`) for a body that could not be
+/// decoded, with `reason` in its source. reqwest has no public constructor
+/// for its errors, and `Error` cannot gain a variant without breaking
+/// exhaustive matches, so the error is produced by reqwest's own decoding.
+async fn rejected_body(reason: String) -> Error {
+    let body = serde_json::Value::String(reason).to_string();
+    match reqwest::Response::from(http::Response::new(body))
+        .json::<RejectedBody>()
+        .await
+    {
+        Err(e) => Error::HttpError(e),
+        Ok(never) => match never {},
+    }
+}
+
+/// The most bytes a compressed context body may decode to, per coding, as
+/// in the Java SDK.
 const MAX_DECODED_LENGTH: u64 = 64 * 1024 * 1024;
 
 /// Undo the `Content-Encoding` list `codings` (applied in order, so undone
@@ -556,7 +626,12 @@ impl Client {
     }
 
     async fn fetch_context_data(&self) -> Result<ContextData, Error> {
-        fetch_context(&self.client, &self.config, &self.application_version).await
+        match &self.fetch_client {
+            Some(client) => {
+                fetch_compressed_context(client, &self.config, &self.application_version).await
+            }
+            None => fetch_context(&self.client, &self.config, &self.application_version).await,
+        }
     }
 
     pub fn create_context_with<I, K, V>(
@@ -601,12 +676,20 @@ impl Client {
 
         let config = self.config.clone();
         let application_version = self.application_version.clone();
+        let compressed = self.fetch_client.is_some();
         context.set_data_fetcher(Box::new(move || {
             run_blocking(async {
-                let client = blocking_client(config.timeout_ms.unwrap_or(3000))?;
-                fetch_context(&client, &config, &application_version)
-                    .await
-                    .map_err(|e| format!("Refresh fetch failed: {}", e))
+                let timeout_ms = config.timeout_ms.unwrap_or(3000);
+                let fetched = if compressed {
+                    let client = compressed_client_builder(timeout_ms)
+                        .build()
+                        .map_err(|e| format!("Failed to build HTTP client: {}", e))?;
+                    fetch_compressed_context(&client, &config, &application_version).await
+                } else {
+                    let client = blocking_client(timeout_ms)?;
+                    fetch_context(&client, &config, &application_version).await
+                };
+                fetched.map_err(|e| format!("Refresh fetch failed: {}", e))
             })?
         }));
 
@@ -669,6 +752,16 @@ fn client_builder(timeout_ms: u64) -> reqwest::ClientBuilder {
     } else {
         builder.timeout(std::time::Duration::from_millis(timeout_ms))
     }
+}
+
+/// [`client_builder`] without reqwest's gzip, Brotli and deflate decoding,
+/// which an application may enable through Cargo feature unification: with
+/// [`ClientBuilder::accept_compressed`] the SDK decodes the context itself.
+fn compressed_client_builder(timeout_ms: u64) -> reqwest::ClientBuilder {
+    client_builder(timeout_ms)
+        .no_gzip()
+        .no_brotli()
+        .no_deflate()
 }
 
 /// Check units the way `Context::set_unit` does (blank or conflicting values).
@@ -1133,6 +1226,18 @@ mod tests {
                 "{:?}",
                 codings
             );
+        }
+    }
+
+    #[test]
+    fn gzip_with_a_reserved_header_flag_is_rejected() {
+        let json = br#"{"experiments":[]}"#;
+        for member in [0, 1] {
+            let mut members = [gzip(json), gzip(json)];
+            // FLG is the fourth header byte; bits 5-7 are reserved.
+            members[member][3] |= 0x20;
+            let body = members.concat();
+            assert!(decode_body("gzip", &body).is_err(), "member {}", member);
         }
     }
 

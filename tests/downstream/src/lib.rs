@@ -1,3 +1,10 @@
+//! The SDK as a dependency of an application that enables reqwest's own
+//! gzip, Brotli and deflate decoding. Cargo unifies those features into the
+//! SDK's reqwest, so this crate checks what such an application sees: with
+//! compression off (the default) everything is reqwest's, exactly as in
+//! 0.3.0; with `accept_compressed(true)` the SDK negotiates and decodes the
+//! context itself, and the publish is left to reqwest.
+
 #[cfg(test)]
 mod tests {
     use absmartly::{Client, ContextData, PublishParams};
@@ -6,6 +13,8 @@ mod tests {
         io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
         net::TcpListener,
     };
+
+    const JSON: &[u8] = b"{\"experiments\":[]}";
 
     async fn serve(
         coding: &'static str,
@@ -32,37 +41,68 @@ mod tests {
         (url, task)
     }
 
-    #[tokio::test]
-    async fn downstream_codecs_still_decode() {
-        let json = b"{\"experiments\":[]}";
-        let mut gz = flate2::write::GzEncoder::new(Vec::new(), Default::default());
-        gz.write_all(json).unwrap();
-        let mut deflate = flate2::write::ZlibEncoder::new(Vec::new(), Default::default());
-        deflate.write_all(json).unwrap();
-        let mut br = Vec::new();
-        brotli::BrotliCompress(&mut &json[..], &mut br, &Default::default()).unwrap();
-        for (coding, bytes) in [
-            ("gzip", gz.finish().unwrap()),
-            ("deflate", deflate.finish().unwrap()),
-            ("br", br),
-        ] {
-            let (url, request) = serve(coding, bytes).await;
-            let client = Client::new(&url, "key", "app", "env").unwrap();
-            assert!(client
-                .create_context([("user", "1")], None)
-                .await
-                .unwrap()
-                .is_ready());
-            assert!(request
-                .await
-                .unwrap()
-                .to_ascii_lowercase()
-                .contains("accept-encoding: gzip, br\r\n"));
+    fn sdk(url: &str, compressed: bool) -> Client {
+        Client::builder()
+            .endpoint(url)
+            .api_key("key")
+            .application("app")
+            .environment("env")
+            .retries(0)
+            .accept_compressed(compressed)
+            .build()
+            .unwrap()
+    }
+
+    /// The Accept-Encoding codings of a captured request, sorted.
+    fn offered(request: &str) -> Vec<String> {
+        let mut codings: Vec<String> = request
+            .to_ascii_lowercase()
+            .lines()
+            .find_map(|line| line.strip_prefix("accept-encoding:").map(str::to_owned))
+            .map(|value| value.split(',').map(|c| c.trim().to_owned()).collect())
+            .unwrap_or_default();
+        codings.sort_unstable();
+        codings
+    }
+
+    fn encoded(coding: &str) -> Vec<u8> {
+        match coding {
+            "gzip" => {
+                let mut gz = flate2::write::GzEncoder::new(Vec::new(), Default::default());
+                gz.write_all(JSON).unwrap();
+                gz.finish().unwrap()
+            }
+            "deflate" => {
+                let mut z = flate2::write::ZlibEncoder::new(Vec::new(), Default::default());
+                z.write_all(JSON).unwrap();
+                z.finish().unwrap()
+            }
+            "br" => {
+                let mut out = Vec::new();
+                brotli::BrotliCompress(&mut &JSON[..], &mut out, &Default::default()).unwrap();
+                out
+            }
+            _ => unreachable!(),
         }
     }
 
+    /// Off: reqwest negotiates and decodes every enabled coding, as in 0.3.0.
     #[tokio::test]
-    async fn downstream_gzip_retains_reqwest_error() {
+    async fn off_leaves_negotiation_and_decoding_to_reqwest() {
+        for coding in ["gzip", "deflate", "br"] {
+            let (url, request) = serve(coding, encoded(coding)).await;
+            let context = sdk(&url, false)
+                .create_context([("user", "1")], None)
+                .await
+                .unwrap();
+            assert!(context.is_ready(), "{coding}");
+            assert_eq!(offered(&request.await.unwrap()), ["br", "deflate", "gzip"]);
+        }
+    }
+
+    /// Off: a malformed gzip body fails with reqwest's own error and cause.
+    #[tokio::test]
+    async fn off_keeps_reqwests_gzip_error() {
         let (url, request) = serve("gzip", b"not gzip".to_vec()).await;
         let expected = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(3))
@@ -77,8 +117,7 @@ mod tests {
             .unwrap_err();
         request.await.unwrap();
         let (url, request) = serve("gzip", b"not gzip".to_vec()).await;
-        let error = Client::new(&url, "key", "app", "env")
-            .unwrap()
+        let error = sdk(&url, false)
             .create_context([("user", "1")], None)
             .await
             .err()
@@ -94,30 +133,53 @@ mod tests {
         request.await.unwrap();
     }
 
+    /// On: the context GET asks for gzip and br only, and the SDK decodes
+    /// them; reqwest's deflate decoding is off for that request.
     #[tokio::test]
-    async fn downstream_publish_keeps_reqwest_negotiation() {
-        let (url, request) = serve("identity", Vec::new()).await;
-        Client::new(&url, "key", "app", "env")
-            .unwrap()
-            .publish(&PublishParams {
-                published_at: 0,
-                units: Vec::new(),
-                hashed: false,
-                exposures: None,
-                goals: None,
-                attributes: None,
-            })
+    async fn on_owns_the_context_fetch() {
+        for coding in ["gzip", "br"] {
+            let (url, request) = serve(coding, encoded(coding)).await;
+            let context = sdk(&url, true)
+                .create_context([("user", "1")], None)
+                .await
+                .unwrap();
+            assert!(context.is_ready(), "{coding}");
+            assert_eq!(offered(&request.await.unwrap()), ["br", "gzip"]);
+        }
+        let (url, request) = serve("deflate", encoded("deflate")).await;
+        let error = sdk(&url, true)
+            .create_context([("user", "1")], None)
             .await
-            .unwrap();
-        let request = request.await.unwrap().to_ascii_lowercase();
-        let mut codings: Vec<_> = request
-            .lines()
-            .find_map(|line| line.strip_prefix("accept-encoding:"))
-            .unwrap()
-            .split(',')
-            .map(str::trim)
-            .collect();
-        codings.sort_unstable();
-        assert_eq!(codings, ["br", "deflate", "gzip"]);
+            .err()
+            .expect("deflate is not decoded with the flag");
+        assert!(
+            matches!(error, absmartly::Error::HttpError(ref e) if e.is_decode()),
+            "{error:?}"
+        );
+        request.await.unwrap();
+    }
+
+    /// Both states: the publish PUT keeps reqwest's own negotiation.
+    #[tokio::test]
+    async fn publish_keeps_reqwests_negotiation() {
+        for compressed in [false, true] {
+            let (url, request) = serve("identity", Vec::new()).await;
+            sdk(&url, compressed)
+                .publish(&PublishParams {
+                    published_at: 0,
+                    units: Vec::new(),
+                    hashed: false,
+                    exposures: None,
+                    goals: None,
+                    attributes: None,
+                })
+                .await
+                .unwrap();
+            assert_eq!(
+                offered(&request.await.unwrap()),
+                ["br", "deflate", "gzip"],
+                "compressed {compressed}"
+            );
+        }
     }
 }
