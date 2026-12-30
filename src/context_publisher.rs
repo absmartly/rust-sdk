@@ -166,3 +166,16 @@ impl DefaultContextPublisher {
         })?
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn batches_split_only_on_an_explicit_payload_too_large_status() {
+        assert!(is_payload_too_large(&Error::HttpStatus(413)));
+        assert!(!is_payload_too_large(&Error::HttpStatus(401)));
+        assert!(!is_payload_too_large(&Error::Timeout(413)));
+        assert!(!is_payload_too_large(&Error::ConfigError("413".into())));
+    }
+}

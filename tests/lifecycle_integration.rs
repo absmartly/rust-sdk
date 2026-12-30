@@ -591,7 +591,7 @@ async fn batch_context(statuses: &[u16]) -> (Server, absmartly::Context) {
         ..Default::default()
     })
     .await;
-    let context = sdk(&server.base)
+    let context = retrying_sdk(&server.base, 0, 30_000)
         .create_context([("session_id", "user-1")], None)
         .await
         .unwrap();
@@ -766,5 +766,24 @@ async fn batches_keep_custom_publishers_on_the_single_call_contract() {
     assert_eq!(context.pending(), 9001);
     context.publish().unwrap();
     assert_eq!(*counts.lock().unwrap(), [9001, 9001]);
+    assert!(server.puts().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn batches_report_when_metadata_alone_fills_the_request() {
+    let (server, mut context) = batch_context(&[]).await;
+    let mut envelope = context.get_publish_params();
+    envelope.attributes = Some(vec![absmartly::Attribute {
+        name: "shared".into(),
+        value: Value::String(String::new()),
+        set_at: envelope.published_at,
+    }]);
+    let padding = 10 * MIB - serde_json::to_vec(&envelope).unwrap().len();
+    context
+        .set_attribute("shared", "x".repeat(padding))
+        .unwrap();
+    context.track("g", Value::Null).unwrap();
+    assert!(context.publish().unwrap_err().contains("metadata"));
+    assert_eq!(context.pending(), 1);
     assert!(server.puts().is_empty());
 }
