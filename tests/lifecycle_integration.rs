@@ -36,7 +36,10 @@ impl Request {
 struct Plan {
     get: VecDeque<u16>,
     put: VecDeque<u16>,
+    put_status: Option<PutStatus>,
 }
+
+type PutStatus = Box<dyn Fn(&Request) -> u16 + Send>;
 
 struct Server {
     base: String,
@@ -123,12 +126,14 @@ async fn start_server(plan: Plan) -> Server {
                 let request = read_request(&mut stream).await;
                 let status = {
                     let mut plan = plan.lock().unwrap();
-                    let queue = if request.method == "PUT" {
-                        &mut plan.put
+                    if request.method == "PUT" {
+                        match &plan.put_status {
+                            Some(status) => status(&request),
+                            None => plan.put.pop_front().unwrap_or(200),
+                        }
                     } else {
-                        &mut plan.get
-                    };
-                    queue.pop_front().unwrap_or(200)
+                        plan.get.pop_front().unwrap_or(200)
+                    }
                 };
                 let body = if request.method == "GET" && status == 200 {
                     CONTEXT_BODY
@@ -944,7 +949,7 @@ async fn batches_resume_a_recovered_goal_past_rejected_exposures() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn batches_fresh_rejections_cannot_consume_every_retry() {
     let (server, mut context) = batch_context(&[
-        413, 413, 413, 200, 413, 413, 413, 413, 200, 413, 413, 413, 413, 413, 200, 413, 413,
+        413, 413, 413, 200, 413, 413, 200, 413, 413, 413, 413, 413, 413, 200, 413, 413,
     ])
     .await;
     context.track("recovered", Value::Null).unwrap();
@@ -957,7 +962,60 @@ async fn batches_fresh_rejections_cannot_consume_every_retry() {
     }
     let sent = sent_names(&server);
     assert_eq!(sent[3], ["fresh1"]);
-    assert_eq!(sent[8], ["recovered"]);
-    assert_eq!(sent[14], ["fresh2"]);
+    assert_eq!(sent[6], ["recovered"]);
+    assert_eq!(sent[13], ["fresh2"]);
     assert_eq!(context.pending(), 7);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn batches_growing_queue_cannot_starve_a_goal_that_recovers_later() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let mut pending = Vec::new();
+    for exposures in [false, true] {
+        for delay in 0..=3 {
+            let recovered = Arc::new(AtomicBool::new(false));
+            let ready = recovered.clone();
+            let accepted = Arc::new(AtomicUsize::new(0));
+            let deliveries = accepted.clone();
+            let server = start_server(Plan {
+                put_status: Some(Box::new(move |request| {
+                    let body: Value = serde_json::from_str(&request.body).unwrap();
+                    if ready.load(Ordering::SeqCst)
+                        && body["goals"][0]["name"] == "old"
+                        && body["goals"].as_array().unwrap().len() == 1
+                        && body["exposures"].is_null()
+                    {
+                        deliveries.fetch_add(1, Ordering::SeqCst);
+                        200
+                    } else {
+                        413
+                    }
+                })),
+                ..Plan::default()
+            })
+            .await;
+            let mut context = sdk(&server.base)
+                .create_context([("session_id", "user-1")], None)
+                .await
+                .unwrap();
+            context.track("old", Value::Null).unwrap();
+            if delay > 0 {
+                assert!(context.publish().is_err());
+            }
+            for round in 1..=10 {
+                recovered.store(round > delay, Ordering::SeqCst);
+                for i in 0..2 {
+                    let name = format!("bad{}", 2 * round + i);
+                    if exposures {
+                        context.treatment(&name).unwrap();
+                    } else {
+                        context.track(&name, Value::Null).unwrap();
+                    }
+                }
+                assert!(context.publish().is_err());
+            }
+            pending.push((context.pending(), accepted.load(Ordering::SeqCst)));
+        }
+    }
+    assert_eq!(pending, [(20, 1); 8]);
 }

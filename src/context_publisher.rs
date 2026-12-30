@@ -61,26 +61,40 @@ const MAX_MESSAGES: usize = 9000;
 const MAX_RECOVERY_ATTEMPTS: usize = 32;
 
 #[derive(Default, Clone, Copy)]
-pub(crate) struct Deferred {
-    exposures: usize,
-    goals: usize,
-    next: usize,
-    retry_first: bool,
+struct RetryWindow {
+    count: usize,
+    first: usize,
+    end: usize,
 }
 
-impl Deferred {
-    fn reject(&mut self, exposure: bool, retrying: bool) {
-        if retrying {
-            self.next += 1;
-        } else if exposure {
-            if self.goals > 0 && self.next >= self.exposures {
-                self.next += 1;
-            }
-            self.exposures += 1;
-        } else {
-            self.goals += 1;
+impl RetryWindow {
+    fn restart(&mut self) {
+        self.first = 0;
+        self.end = self.count;
+    }
+
+    fn reject(&mut self, retrying: bool) {
+        if !retrying {
+            self.count += 1;
+        } else if self.first < self.end {
+            self.first += 1;
         }
     }
+
+    fn confirm(&mut self, count: usize) {
+        self.count -= count;
+        if self.first < self.end {
+            self.end -= count;
+        }
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+pub(crate) struct Deferred {
+    exposures: RetryWindow,
+    goals: RetryWindow,
+    retry_first: bool,
+    fresh_goals_first: bool,
 }
 
 fn wire_size(value: &impl serde::Serialize) -> Result<usize, String> {
@@ -164,55 +178,62 @@ impl DefaultContextPublisher {
             let mut failure = None;
             let mut remote_failure = None;
             let mut remaining = MAX_RECOVERY_ATTEMPTS;
-            let previous = *deferred;
-            let split = if previous.goals > 0 {
-                exposures.len()
+            if deferred.exposures.first == deferred.exposures.end
+                && deferred.goals.first == deferred.goals.end
+            {
+                deferred.exposures.restart();
+                deferred.goals.restart();
+            }
+            let exp = deferred.exposures;
+            let goals_retry = deferred.goals;
+            let retry_first = deferred.retry_first;
+            let n = exposures.len();
+            let split = if goals_retry.count > 0 || deferred.fresh_goals_first {
+                n
             } else {
                 total
             };
-            let cursor = if previous.next < previous.exposures + previous.goals {
-                previous.next
-            } else {
-                0
-            };
-            let skip_exposures = cursor.min(previous.exposures);
-            let skip_goals = cursor - skip_exposures;
             let mut ranges = [
-                (false, previous.exposures..split),
-                (false, split + previous.goals..total),
-                (true, skip_exposures..previous.exposures),
-                (
-                    true,
-                    exposures.len() + skip_goals..exposures.len() + previous.goals,
-                ),
-                (true, 0..skip_exposures),
-                (true, exposures.len()..exposures.len() + skip_goals),
+                (false, exp.count..split),
+                (false, split + goals_retry.count..total),
+                (true, exp.first..exp.end),
+                (true, n + goals_retry.first..n + goals_retry.end),
+                (true, 0..exp.first),
+                (true, n..n + goals_retry.first),
+                (true, exp.end..exp.count),
+                (true, n + goals_retry.end..n + goals_retry.count),
             ];
-            if previous.retry_first {
+            if deferred.fresh_goals_first {
+                ranges.swap(0, 1);
+            }
+            if retry_first {
                 ranges.rotate_left(2);
             }
-            deferred.next = cursor;
             deferred.retry_first = false;
             for (retrying, range) in ranges {
                 if range.is_empty() {
                     continue;
                 }
                 deferred.retry_first =
-                    !retrying && !previous.retry_first && previous.exposures + previous.goals > 0;
+                    !retrying && !retry_first && exp.count + goals_retry.count > 0;
                 let mut start = range.start;
-                if retrying {
-                    deferred.next = if start < exposures.len() {
-                        start
-                    } else {
-                        deferred.exposures + (start - exposures.len())
-                    };
-                }
                 while start < range.end {
                     let (end, bytes) =
                         batch_end(exposures, goals, start, range.end, batch_limit, envelope)?;
                     let exposure = start < exposures.len();
+                    let queue = if exposure {
+                        &mut deferred.exposures
+                    } else {
+                        &mut deferred.goals
+                    };
+                    let mut reject = || {
+                        if !retrying {
+                            deferred.fresh_goals_first = exposure;
+                        }
+                        queue.reject(retrying);
+                    };
                     if bytes > MAX_BYTES {
-                        deferred.reject(exposure, retrying);
+                        reject();
                         failure =
                             Some("Publish event exceeds the collector size limit".to_string());
                         start = end;
@@ -236,11 +257,7 @@ impl DefaultContextPublisher {
                         Ok(()) => {
                             accepted[start..end].fill(true);
                             if retrying {
-                                if exposure {
-                                    deferred.exposures -= end - start;
-                                } else {
-                                    deferred.goals -= end - start;
-                                }
+                                queue.confirm(end - start);
                             }
                             if rejected > 0 {
                                 batch_limit = limit;
@@ -253,7 +270,7 @@ impl DefaultContextPublisher {
                                 batch_limit = (end - start).div_ceil(2);
                                 continue;
                             }
-                            deferred.reject(exposure, retrying);
+                            reject();
                             rejected += 1;
                             if rejected >= 2 {
                                 return Err(format!("Publish failed: {error}"));
