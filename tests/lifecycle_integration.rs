@@ -965,6 +965,12 @@ async fn batches_fresh_rejections_cannot_consume_every_retry() {
     assert_eq!(sent[6], ["recovered"]);
     assert_eq!(sent[13], ["fresh2"]);
     assert_eq!(context.pending(), 7);
+    context.publish().unwrap();
+    let sent = sent_names(&server);
+    assert_eq!(sent[16], ["bad", "bad"]);
+    assert_eq!(sent[17], ["bad", "bad"]);
+    assert_eq!(sent[18], ["fresh3", "bad", "bad"]);
+    assert_eq!(context.pending(), 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
