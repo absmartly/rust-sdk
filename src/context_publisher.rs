@@ -64,6 +64,7 @@ const MAX_RECOVERY_ATTEMPTS: usize = 32;
 pub(crate) struct Deferred {
     exposures: usize,
     goals: usize,
+    next: usize,
 }
 
 fn wire_size(value: &impl serde::Serialize) -> Result<usize, String> {
@@ -153,14 +154,33 @@ impl DefaultContextPublisher {
             } else {
                 total
             };
+            let cursor = if previous.next < previous.exposures + previous.goals {
+                previous.next
+            } else {
+                0
+            };
+            let skip_exposures = cursor.min(previous.exposures);
+            let skip_goals = cursor - skip_exposures;
             let ranges = [
                 (false, previous.exposures..split),
                 (false, split + previous.goals..total),
-                (true, 0..previous.exposures),
-                (true, exposures.len()..exposures.len() + previous.goals),
+                (true, skip_exposures..previous.exposures),
+                (
+                    true,
+                    exposures.len() + skip_goals..exposures.len() + previous.goals,
+                ),
+                (true, 0..skip_exposures),
+                (true, exposures.len()..exposures.len() + skip_goals),
             ];
             for (retrying, range) in ranges {
                 let mut start = range.start;
+                if retrying && !range.is_empty() {
+                    deferred.next = if start < exposures.len() {
+                        start
+                    } else {
+                        deferred.exposures + (start - exposures.len())
+                    };
+                }
                 while start < range.end {
                     let (end, bytes) =
                         batch_end(exposures, goals, start, range.end, batch_limit, envelope)?;
@@ -170,7 +190,9 @@ impl DefaultContextPublisher {
                         &mut deferred.goals
                     };
                     if bytes > MAX_BYTES {
-                        if !retrying {
+                        if retrying {
+                            deferred.next += 1;
+                        } else {
                             *rejected_prefix += 1;
                         }
                         failure =
@@ -209,7 +231,9 @@ impl DefaultContextPublisher {
                                 batch_limit = (end - start).div_ceil(2);
                                 continue;
                             }
-                            if !retrying {
+                            if retrying {
+                                deferred.next += 1;
+                            } else {
                                 *rejected_prefix += 1;
                             }
                             rejected += 1;

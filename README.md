@@ -327,7 +327,7 @@ Sometimes it is necessary to ensure all events have been published to the ABsmar
 context.publish()?;
 ```
 
-The publisher installed by `Client` sends sequential requests targeting 9 MiB of UTF-8 JSON and 9,000 messages after unit expansion. A single event can use up to 10 MiB including shared attributes. HTTP 413 triggers smaller requests. A rejected event stays pending while other events can proceed. After the first HTTP 413, the publisher makes up to 32 more batch attempts. Two consecutive single-event HTTP 413 responses stop it sooner. The next publish tries untested events before previously rejected ones.
+The publisher installed by `Client` sends sequential requests targeting 9 MiB of UTF-8 JSON and 9,000 messages after unit expansion. A single event can use up to 10 MiB including shared attributes. HTTP 413 triggers smaller requests. A rejected event stays pending while other events can proceed. After the first HTTP 413, the publisher makes up to 32 more batch attempts. Two consecutive single-event HTTP 413 responses stop it sooner. The next publish tries untested events first, then resumes the rejected events where the last retry stopped.
 
 On any runtime, `publish()` waits for delivery and returns `Err` on failure. On partial success, the logger receives a `publish` event for the confirmed events before the `error` event. A later `publish()` or `finalize()` retries only unconfirmed events. Publishers supplied via `set_publisher()` still receive all pending events in one call.
 

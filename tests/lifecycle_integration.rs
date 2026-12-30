@@ -863,10 +863,10 @@ async fn batches_preserve_deferred_events_on_interrupted_retry() {
         plan.extend(vec![413; count]);
         plan.push(200);
     }
-    plan.extend([413, 413, 413, 413, 200, 413, 413, 413, 413]);
+    plan.extend([413, 413, 413, 413, 200, 200, 413, 413, 413]);
     let (server, mut context) = batch_context(&plan).await;
-    for _ in 0..4 {
-        context.track("bad", Value::Null).unwrap();
+    for i in 1..=4 {
+        context.track(&i.to_string(), Value::Null).unwrap();
         context.track("good", Value::Null).unwrap();
     }
     assert!(context.publish().is_err());
@@ -876,7 +876,8 @@ async fn batches_preserve_deferred_events_on_interrupted_retry() {
     context.track("fresh", Value::Null).unwrap();
     assert!(context.publish().is_err());
     assert_eq!(sent_names(&server)[21], ["fresh"]);
-    assert_eq!(context.pending(), 4);
+    assert_eq!(sent_names(&server)[22], ["3", "4"]);
+    assert_eq!(context.pending(), 2);
     context.publish().unwrap();
     assert_eq!(context.pending(), 0);
 }
@@ -922,4 +923,22 @@ async fn batches_include_the_exposure_array_when_just_over_target() {
     assert_eq!(puts.len(), 2);
     assert_eq!(puts[0].body.len(), first);
     assert!(puts[1].body.len() < 9 * MIB);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn batches_resume_a_recovered_goal_past_rejected_exposures() {
+    let (server, mut context) =
+        batch_context(&[413, 413, 413, 413, 413, 413, 413, 200, 413, 413, 413]).await;
+    context.track("goal", Value::Null).unwrap();
+    assert!(context.publish().is_err());
+    context.treatment("first").unwrap();
+    context.treatment("second").unwrap();
+    assert!(context.publish().is_err());
+    assert!(context.publish().is_err());
+    assert_eq!(context.pending(), 3);
+    assert!(context.publish().is_err());
+    assert_eq!(sent_names(&server)[7], ["goal"]);
+    assert_eq!(context.pending(), 2);
+    context.publish().unwrap();
+    assert_eq!(context.pending(), 0);
 }
