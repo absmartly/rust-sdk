@@ -327,9 +327,9 @@ Sometimes it is necessary to ensure all events have been published to the ABsmar
 context.publish()?;
 ```
 
-The publisher installed by `Client` sends sequential requests targeting 9 MiB of UTF-8 JSON and 9,000 messages after unit expansion. A single event can use up to 10 MiB including shared attributes. HTTP 413 triggers smaller requests. A rejected event stays pending while other events can proceed. Two consecutive single-event HTTP 413 responses stop the attempt.
+The publisher installed by `Client` sends sequential requests targeting 9 MiB of UTF-8 JSON and 9,000 messages after unit expansion. A single event can use up to 10 MiB including shared attributes. HTTP 413 triggers smaller requests. A rejected event stays pending while other events can proceed. After the first HTTP 413, the publisher makes up to 32 more batch attempts. Two consecutive single-event HTTP 413 responses stop it sooner. The next publish tries untested events before previously rejected ones.
 
-On any runtime, `publish()` waits for delivery and returns `Err` on failure. The event logger receives an `error` event. A later `publish()` or `finalize()` retries only unconfirmed events. Publishers supplied via `set_publisher()` still receive all pending events in one call.
+On any runtime, `publish()` waits for delivery and returns `Err` on failure. On partial success, the logger receives a `publish` event for the confirmed events before the `error` event. A later `publish()` or `finalize()` retries only unconfirmed events. Publishers supplied via `set_publisher()` still receive all pending events in one call.
 
 ### Finalizing
 
@@ -376,7 +376,7 @@ let mut context = client.create_context(units, Some(options)).await?;
 | `error`    | Data load fails; the publisher returns an error from `publish()`, `finalize()` or `close()`; `refresh()` has no fetcher or its fetch fails; `refresh_with()` is called on a context that is not ready, finalizing or finalized; or `publish()`, `finalize()` or `close()` discards a failed context's events | `{"message": "<error>"}` (`None` from `become_failed()`) |
 | `ready`    | Context turns ready                                | `ContextData` used to initialize       |
 | `refresh`  | `refresh()` method succeeds                        | `ContextData` used to refresh          |
-| `publish`  | `publish()` method succeeds                        | `PublishParams` sent to collector      |
+| `publish`  | A publish confirms some or all pending events      | `PublishParams` for confirmed events      |
 | `exposure` | `treatment()` succeeds on first exposure           | `Exposure` enqueued for publishing     |
 | `goal`     | `track()` method succeeds                          | `Goal` enqueued for publishing         |
 | `finalize` | `finalize()` method succeeds the first time        | `None`                                 |

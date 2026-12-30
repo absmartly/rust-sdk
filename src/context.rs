@@ -438,7 +438,7 @@ impl Context {
     }
 
     pub(crate) fn set_default_publisher(&mut self, publisher: DefaultContextPublisher) {
-        self.publisher = Some(Publisher::Default(Box::new(publisher)));
+        self.publisher = Some(Publisher::Default(Box::new(publisher), Default::default()));
     }
 
     /// Record the client's `application` and `environment` names so audiences
@@ -1308,20 +1308,36 @@ impl Context {
             return Ok(());
         }
 
-        let params = self.build_publish_params();
+        let mut params = self.build_publish_params();
 
-        if let Some(publisher) = &self.publisher {
+        if let Some(publisher) = &mut self.publisher {
             let result = match publisher {
                 Publisher::Custom(custom) => custom.publish(&params),
-                Publisher::Default(default) => {
+                Publisher::Default(default, deferred) => {
                     let mut accepted = vec![false; self.pending];
-                    let result = default.publish_pending(&params, &mut accepted);
+                    let result = default.publish_pending(&params, &mut accepted, deferred);
                     if result.is_err() {
-                        let mut delivered = accepted.into_iter();
+                        let mut delivered = accepted.iter().copied();
                         self.exposures
                             .retain(|_| !delivered.next().unwrap_or(false));
                         self.goals.retain(|_| !delivered.next().unwrap_or(false));
                         self.pending = self.exposures.len() + self.goals.len();
+                        if self.pending < accepted.len() {
+                            let mut delivered = accepted.into_iter();
+                            if let Some(events) = &mut params.exposures {
+                                events.retain(|_| delivered.next().unwrap_or(false));
+                                if events.is_empty() {
+                                    params.exposures = None;
+                                }
+                            }
+                            if let Some(events) = &mut params.goals {
+                                events.retain(|_| delivered.next().unwrap_or(false));
+                                if events.is_empty() {
+                                    params.goals = None;
+                                }
+                            }
+                            self.log_delivery(&params);
+                        }
                     }
                     result
                 }
@@ -1336,17 +1352,17 @@ impl Context {
         self.exposures.clear();
         self.goals.clear();
 
-        if self.event_logger.is_none() {
-            return Ok(());
-        }
-        match serde_json::to_value(&params) {
+        self.log_delivery(&params);
+        Ok(())
+    }
+
+    fn log_delivery(&self, params: &PublishParams) {
+        match serde_json::to_value(params) {
             Ok(value) => self.log_event("publish", Some(value)),
             Err(e) => {
                 error!("Failed to serialize publish params: {}", e);
             }
         }
-
-        Ok(())
     }
 
     pub fn get_publish_params(&mut self) -> PublishParams {

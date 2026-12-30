@@ -1,8 +1,8 @@
-use crate::models::PublishParams;
+use crate::models::{Exposure, Goal, PublishParams};
 use crate::sdk::{blocking_client, run_blocking, send_publish, Config, Error};
 
 pub(crate) enum Publisher {
-    Default(Box<DefaultContextPublisher>),
+    Default(Box<DefaultContextPublisher>, Deferred),
     Custom(Box<dyn ContextPublisher>),
 }
 
@@ -58,11 +58,54 @@ impl ContextPublisher for DefaultContextPublisher {
 const TARGET_BYTES: usize = 9 * 1024 * 1024;
 const MAX_BYTES: usize = 10 * 1024 * 1024;
 const MAX_MESSAGES: usize = 9000;
+const MAX_RECOVERY_ATTEMPTS: usize = 32;
+
+#[derive(Default, Clone, Copy)]
+pub(crate) struct Deferred {
+    exposures: usize,
+    goals: usize,
+}
 
 fn wire_size(value: &impl serde::Serialize) -> Result<usize, String> {
     serde_json::to_vec(value)
         .map(|bytes| bytes.len())
         .map_err(|error| format!("Publish failed: {error}"))
+}
+
+fn batch_end(
+    exposures: &[Exposure],
+    goals: &[Goal],
+    start: usize,
+    stop: usize,
+    batch_limit: usize,
+    envelope: usize,
+) -> Result<(usize, usize), String> {
+    let mut end = start;
+    let mut bytes = envelope;
+    while end < stop && end - start < batch_limit {
+        let item_bytes = if end < exposures.len() {
+            wire_size(&exposures[end])?
+                + if end == start {
+                    r#","exposures":[]"#.len()
+                } else {
+                    1
+                }
+        } else {
+            wire_size(&goals[end - exposures.len()])?
+                + if end == start || end == exposures.len() {
+                    r#","goals":[]"#.len()
+                } else {
+                    1
+                }
+        };
+        if end != start && bytes + item_bytes > TARGET_BYTES {
+            break;
+        }
+        bytes += item_bytes;
+        end += 1;
+    }
+
+    Ok((end, bytes))
 }
 
 fn is_payload_too_large(error: &Error) -> bool {
@@ -78,6 +121,7 @@ impl DefaultContextPublisher {
         &self,
         params: &PublishParams,
         accepted: &mut [bool],
+        deferred: &mut Deferred,
     ) -> Result<(), String> {
         run_blocking(async {
             let client = blocking_client(self.config.timeout_ms.unwrap_or(3000))?;
@@ -98,69 +142,86 @@ impl DefaultContextPublisher {
                 return Err("Publish metadata exceeds the collector size limit".to_string());
             }
 
-            let mut start = 0;
             let mut batch_limit = limit;
             let mut rejected = 0;
             let mut failure = None;
-            while start < total {
-                let mut end = start;
-                let mut bytes = envelope;
-                while end < total && end - start < batch_limit {
-                    let item_bytes = if end < exposures.len() {
-                        wire_size(&exposures[end])?
-                            + if end == start {
-                                r#","exposures":[]"#.len()
-                            } else {
-                                1
-                            }
+            let mut remote_failure = None;
+            let mut remaining = MAX_RECOVERY_ATTEMPTS;
+            let previous = *deferred;
+            let split = if previous.goals > 0 {
+                exposures.len()
+            } else {
+                total
+            };
+            let ranges = [
+                (false, previous.exposures..split),
+                (false, split + previous.goals..total),
+                (true, 0..previous.exposures),
+                (true, exposures.len()..exposures.len() + previous.goals),
+            ];
+            for (retrying, range) in ranges {
+                let mut start = range.start;
+                while start < range.end {
+                    let (end, bytes) =
+                        batch_end(exposures, goals, start, range.end, batch_limit, envelope)?;
+                    let rejected_prefix = if start < exposures.len() {
+                        &mut deferred.exposures
                     } else {
-                        wire_size(&goals[end - exposures.len()])?
-                            + if end == start || end == exposures.len() {
-                                r#","goals":[]"#.len()
-                            } else {
-                                1
-                            }
+                        &mut deferred.goals
                     };
-                    if end != start && bytes + item_bytes > TARGET_BYTES {
-                        break;
-                    }
-                    bytes += item_bytes;
-                    end += 1;
-                }
-
-                if bytes > MAX_BYTES {
-                    failure = Some("Publish event exceeds the collector size limit".to_string());
-                    start = end;
-                    continue;
-                }
-
-                batch.exposures = (start < exposures.len())
-                    .then(|| exposures[start..end.min(exposures.len())].to_vec());
-                batch.goals = (end > exposures.len()).then(|| {
-                    goals[start.saturating_sub(exposures.len())..end - exposures.len()].to_vec()
-                });
-                match send_publish(&client, &self.config, &self.application_version, &batch).await {
-                    Ok(()) => {
-                        accepted[start..end].fill(true);
-                        if rejected > 0 {
-                            batch_limit = limit;
+                    if bytes > MAX_BYTES {
+                        if !retrying {
+                            *rejected_prefix += 1;
                         }
-                        rejected = 0;
+                        failure =
+                            Some("Publish event exceeds the collector size limit".to_string());
+                        start = end;
+                        continue;
                     }
-                    Err(error) if is_payload_too_large(&error) => {
-                        if end - start > 1 {
-                            batch_limit = (end - start).div_ceil(2);
-                            continue;
-                        }
-                        rejected += 1;
-                        if rejected >= 2 {
+
+                    if let Some(error) = &remote_failure {
+                        if remaining == 0 {
                             return Err(format!("Publish failed: {error}"));
                         }
-                        failure = Some(format!("Publish failed: {error}"));
+                        remaining -= 1;
                     }
-                    Err(error) => return Err(format!("Publish failed: {error}")),
+                    batch.exposures = (start < exposures.len())
+                        .then(|| exposures[start..end.min(exposures.len())].to_vec());
+                    batch.goals = (end > exposures.len()).then(|| {
+                        goals[start.saturating_sub(exposures.len())..end - exposures.len()].to_vec()
+                    });
+                    match send_publish(&client, &self.config, &self.application_version, &batch)
+                        .await
+                    {
+                        Ok(()) => {
+                            accepted[start..end].fill(true);
+                            if retrying {
+                                *rejected_prefix -= end - start;
+                            }
+                            if rejected > 0 {
+                                batch_limit = limit;
+                            }
+                            rejected = 0;
+                        }
+                        Err(error) if is_payload_too_large(&error) => {
+                            remote_failure = Some(error.to_string());
+                            if end - start > 1 {
+                                batch_limit = (end - start).div_ceil(2);
+                                continue;
+                            }
+                            if !retrying {
+                                *rejected_prefix += 1;
+                            }
+                            rejected += 1;
+                            if rejected >= 2 {
+                                return Err(format!("Publish failed: {error}"));
+                            }
+                            failure = Some(format!("Publish failed: {error}"));
+                        }
+                        Err(error) => return Err(format!("Publish failed: {error}")),
+                    }
+                    start = end;
                 }
-                start = end;
             }
             failure.map_or(Ok(()), Err)
         })?

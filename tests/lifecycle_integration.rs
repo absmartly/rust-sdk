@@ -682,15 +682,19 @@ async fn batches_skip_a_rejected_singleton_and_retry_it_on_finalize() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn batches_stop_after_two_consecutive_remote_singleton_rejections() {
-    let (server, mut context) = batch_context(&[413; 4]).await;
+    let (server, mut context) = batch_context(&[413, 413, 413, 413, 200, 413, 413, 413]).await;
     for name in ["a", "b", "c", "d"] {
         context.track(name, Value::Null).unwrap();
     }
     assert!(context.publish().is_err());
     assert_eq!(server.puts().len(), 4);
     assert_eq!(context.pending(), 4);
-    context.publish().unwrap();
-    assert_eq!(sent_names(&server)[4], ["a", "b", "c", "d"]);
+    context.track("new", Value::Null).unwrap();
+    assert!(context.publish().is_err());
+    assert_eq!(sent_names(&server)[4], ["c", "d", "new"]);
+    assert_eq!(context.pending(), 2);
+    context.finalize().unwrap();
+    assert_eq!(sent_names(&server)[8], ["a", "b"]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -786,4 +790,113 @@ async fn batches_report_when_metadata_alone_fills_the_request() {
     assert!(context.publish().unwrap_err().contains("metadata"));
     assert_eq!(context.pending(), 1);
     assert!(server.puts().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn batches_bound_413_recovery_even_with_intermittent_success() {
+    let mut cycle = vec![413; 11];
+    cycle.push(200);
+    let mut plan = cycle.repeat(2);
+    plan.extend([413; 9]);
+    let (server, mut context) = batch_context(&plan).await;
+    for i in 0..1000 {
+        context.track(&i.to_string(), Value::Null).unwrap();
+    }
+    assert!(context.publish().unwrap_err().contains("413"));
+    assert_eq!(server.puts().len(), 33);
+    assert_eq!(context.pending(), 998);
+    context.publish().unwrap();
+    let sent = sent_names(&server);
+    assert_eq!(sent[33].len(), 996);
+    assert_eq!(sent[33][0], "4");
+    assert_eq!(sent[34], ["0", "2"]);
+    assert_eq!(context.pending(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn batches_allow_unlimited_success_without_413() {
+    let (server, mut context) = batch_context(&[]).await;
+    for i in 1..300 {
+        context.set_unit(&i.to_string(), "user").unwrap();
+    }
+    for _ in 0..1000 {
+        context.track("g", Value::Null).unwrap();
+    }
+    context.publish().unwrap();
+    assert_eq!(server.puts().len(), 34);
+    assert_eq!(context.pending(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn batches_report_accepted_events_between_rejections() {
+    let (server, mut context) = batch_context(&[413, 413, 413, 200, 413, 413, 200]).await;
+    let (options, log) = logging_options();
+    let logger = options.event_logger.unwrap();
+    context.set_event_logger(Box::new(move |ctx, name, data| logger(ctx, name, data)));
+    for name in ["bad1", "good1", "bad2", "good2"] {
+        context.track(name, Value::Null).unwrap();
+    }
+    log.lock().unwrap().clear();
+    assert!(context.publish().is_err());
+    assert_eq!(context.pending(), 2);
+    assert_eq!(sent_names(&server)[4], ["bad2", "good2"]);
+    assert_eq!(names(&log), ["publish", "error"]);
+    let events = log.lock().unwrap();
+    let delivery = events[0].1.as_ref().unwrap();
+    assert_eq!(delivery["goals"][0]["name"], "good1");
+    assert_eq!(delivery["goals"][1]["name"], "good2");
+    assert_eq!(delivery["goals"].as_array().unwrap().len(), 2);
+    drop(events);
+    context.publish().unwrap();
+    assert_eq!(names(&log), ["publish", "error", "publish"]);
+    let events = log.lock().unwrap();
+    let retry = events[2].1.as_ref().unwrap();
+    assert_eq!(retry["goals"][0]["name"], "bad1");
+    assert_eq!(retry["goals"][1]["name"], "bad2");
+    assert_eq!(retry["goals"].as_array().unwrap().len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn batches_preserve_deferred_events_on_interrupted_retry() {
+    let mut plan = Vec::new();
+    for count in [4, 4, 3, 2] {
+        plan.extend(vec![413; count]);
+        plan.push(200);
+    }
+    plan.extend([413, 413, 413, 413, 200, 413, 413, 413, 413]);
+    let (server, mut context) = batch_context(&plan).await;
+    for _ in 0..4 {
+        context.track("bad", Value::Null).unwrap();
+        context.track("good", Value::Null).unwrap();
+    }
+    assert!(context.publish().is_err());
+    assert_eq!(context.pending(), 4);
+    assert!(context.publish().is_err());
+    assert_eq!(context.pending(), 4);
+    context.track("fresh", Value::Null).unwrap();
+    assert!(context.publish().is_err());
+    assert_eq!(sent_names(&server)[21], ["fresh"]);
+    assert_eq!(context.pending(), 4);
+    context.publish().unwrap();
+    assert_eq!(context.pending(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn batches_resume_rejected_exposures_and_goals_independently() {
+    let (server, mut context) = batch_context(&[413, 413, 413, 413, 200, 200, 401]).await;
+    context.treatment("exp_test").unwrap();
+    for name in ["bad", "one", "two"] {
+        context.track(name, Value::Null).unwrap();
+    }
+    assert!(context.publish().is_err());
+    assert_eq!(context.pending(), 4);
+    assert!(context.publish().unwrap_err().contains("401"));
+    assert_eq!(context.pending(), 1);
+    context.publish().unwrap();
+    let sent = sent_names(&server);
+    assert_eq!(sent[4], ["one", "two"]);
+    assert_eq!(sent[5], ["exp_test"]);
+    assert_eq!(sent[6], ["bad"]);
+    assert_eq!(sent[7], ["bad"]);
+    assert_eq!(context.pending(), 0);
 }
