@@ -58,7 +58,7 @@ impl ContextPublisher for DefaultContextPublisher {
 const TARGET_BYTES: usize = 9 * 1024 * 1024;
 const MAX_BYTES: usize = 10 * 1024 * 1024;
 const MAX_MESSAGES: usize = 9000;
-const MAX_RECOVERY_ATTEMPTS: usize = 32;
+const MAX_ATTEMPTS_WITH_RECOVERY: usize = 33;
 
 #[derive(Default, Clone, Copy)]
 struct RetryWindow {
@@ -177,7 +177,7 @@ impl DefaultContextPublisher {
             let mut rejected = 0;
             let mut failure = None;
             let mut remote_failure = None;
-            let mut remaining = MAX_RECOVERY_ATTEMPTS;
+            let mut attempts = 0;
             if deferred.exposures.first == deferred.exposures.end
                 && deferred.goals.first == deferred.goals.end
             {
@@ -209,13 +209,8 @@ impl DefaultContextPublisher {
             if retry_first {
                 ranges.rotate_left(2);
             }
-            deferred.retry_first = false;
+            deferred.retry_first = !retry_first && exp.count + goals_retry.count > 0;
             for (retrying, range) in ranges {
-                if range.is_empty() {
-                    continue;
-                }
-                deferred.retry_first =
-                    !retrying && !retry_first && exp.count + goals_retry.count > 0;
                 let mut start = range.start;
                 while start < range.end {
                     let (end, bytes) =
@@ -241,11 +236,11 @@ impl DefaultContextPublisher {
                     }
 
                     if let Some(error) = &remote_failure {
-                        if remaining == 0 {
+                        if attempts >= MAX_ATTEMPTS_WITH_RECOVERY {
                             return Err(format!("Publish failed: {error}"));
                         }
-                        remaining -= 1;
                     }
+                    attempts += 1;
                     batch.exposures = (start < exposures.len())
                         .then(|| exposures[start..end.min(exposures.len())].to_vec());
                     batch.goals = (end > exposures.len()).then(|| {
@@ -258,6 +253,8 @@ impl DefaultContextPublisher {
                             accepted[start..end].fill(true);
                             if retrying {
                                 queue.confirm(end - start);
+                            } else {
+                                deferred.fresh_goals_first = end <= n;
                             }
                             if rejected > 0 {
                                 batch_limit = limit;
@@ -279,10 +276,17 @@ impl DefaultContextPublisher {
                         }
                         Err(error) => return Err(format!("Publish failed: {error}")),
                     }
+                    if retrying {
+                        deferred.retry_first = false;
+                    }
                     start = end;
                 }
             }
-            failure.map_or(Ok(()), Err)
+            if let Some(error) = failure {
+                return Err(error);
+            }
+            *deferred = Deferred::default();
+            Ok(())
         })?
     }
 }

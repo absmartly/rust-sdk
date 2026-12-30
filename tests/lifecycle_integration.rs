@@ -1025,3 +1025,138 @@ async fn batches_growing_queue_cannot_starve_a_goal_that_recovers_later() {
     }
     assert_eq!(pending, [(20, 1); 8]);
 }
+
+async fn capped_collector(initial_rejections: usize) -> (Server, absmartly::Context) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let attempts = AtomicUsize::new(0);
+    let server = start_server(Plan {
+        put_status: Some(Box::new(move |request| {
+            if attempts.fetch_add(1, Ordering::Relaxed) < initial_rejections
+                || request.body.len() > 1000
+            {
+                413
+            } else {
+                200
+            }
+        })),
+        ..Plan::default()
+    })
+    .await;
+    let context = sdk(&server.base)
+        .create_context([("session_id", "user-1")], None)
+        .await
+        .unwrap();
+    (server, context)
+}
+
+fn accepted_names(server: &Server, initial_rejections: usize) -> Vec<String> {
+    server
+        .puts()
+        .into_iter()
+        .zip(sent_names(server))
+        .skip(initial_rejections)
+        .filter(|(request, _)| request.body.len() <= 1000)
+        .flat_map(|(_, names)| names)
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn batches_budget_preserves_the_older_retry_after_a_final_fresh_success() {
+    let (server, mut context) = capped_collector(1).await;
+    context.track("old", Value::Null).unwrap();
+    assert!(context.publish().unwrap_err().contains("413"));
+    let mut expected = Vec::new();
+    for round in 0..4 {
+        let start = server.puts().len();
+        if round == 1 {
+            expected.push("old".to_string());
+        }
+        for i in 0..28 {
+            let name = (round * 28 + i).to_string();
+            context
+                .track(&name, serde_json::json!({"p": "x".repeat(500)}))
+                .unwrap();
+            expected.push(name);
+        }
+        assert!(context.publish().unwrap_err().contains("413"));
+        assert_eq!(server.puts().len() - start, 33);
+    }
+    assert_eq!(sent_names(&server)[34], ["old"]);
+    context.publish().unwrap();
+    assert_eq!(accepted_names(&server, 1), expected);
+    assert_eq!(context.pending(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn batches_budget_rotates_fresh_queues_after_exposure_splits() {
+    for initial_rejections in [0, 3] {
+        let (server, mut context) = capped_collector(initial_rejections).await;
+        let mut expected = Vec::new();
+        if initial_rejections > 0 {
+            context.treatment("old exposure").unwrap();
+            context.track("old goal", Value::Null).unwrap();
+            assert!(context.publish().unwrap_err().contains("413"));
+            expected.extend(["old exposure".to_string(), "old goal".to_string()]);
+        }
+        context.track("goal", Value::Null).unwrap();
+        expected.push("goal".to_string());
+        for round in 0..4 {
+            let start = server.puts().len();
+            for i in 0..28 {
+                let name = format!("{}{}", round * 28 + i, "x".repeat(600));
+                context.treatment(&name).unwrap();
+                expected.push(name);
+            }
+            assert!(context.publish().unwrap_err().contains("413"));
+            assert!(server.puts().len() - start <= 33);
+        }
+        let delivered = accepted_names(&server, initial_rejections);
+        assert!(delivered.iter().any(|name| name == "goal"));
+        if initial_rejections > 0 {
+            assert!(delivered.iter().any(|name| name == "old goal"));
+            assert!(delivered.iter().any(|name| name == "old exposure"));
+        }
+        context.publish().unwrap();
+        let mut accepted = accepted_names(&server, initial_rejections);
+        accepted.sort();
+        expected.sort();
+        assert_eq!(accepted, expected);
+        assert_eq!(context.pending(), 0);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn batches_budget_rotates_when_the_first_rejection_uses_the_last_attempt() {
+    let server = start_server(Plan {
+        put_status: Some(Box::new(|request| {
+            let body: Value = serde_json::from_str(&request.body).unwrap();
+            if body["exposures"].is_array() && body["goals"].is_array() {
+                413
+            } else {
+                200
+            }
+        })),
+        ..Plan::default()
+    })
+    .await;
+    let mut context = sdk(&server.base)
+        .create_context([("session_id", "user-1")], None)
+        .await
+        .unwrap();
+    for i in 1..300 {
+        context.set_unit(&i.to_string(), "user").unwrap();
+    }
+    context.track("goal", Value::Null).unwrap();
+    for i in 0..961 {
+        context.treatment(&i.to_string()).unwrap();
+    }
+    assert!(context.publish().unwrap_err().contains("413"));
+    assert_eq!(server.puts().len(), 33);
+    assert_eq!(context.pending(), 2);
+    for i in 961..1921 {
+        context.treatment(&i.to_string()).unwrap();
+    }
+    context.publish().unwrap();
+    assert_eq!(sent_names(&server)[33], ["goal"]);
+    assert_eq!(context.pending(), 0);
+}
