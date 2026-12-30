@@ -900,3 +900,26 @@ async fn batches_resume_rejected_exposures_and_goals_independently() {
     assert_eq!(sent[7], ["bad"]);
     assert_eq!(context.pending(), 0);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn batches_include_the_exposure_array_when_just_over_target() {
+    let (server, mut context) = batch_context(&[]).await;
+    context.treatment("exp_test").unwrap();
+    context.track("g", serde_json::json!({"p": ""})).unwrap();
+    let mut sample = context.get_publish_params();
+    let first = serde_json::to_vec(&sample).unwrap().len();
+    let goals = sample.goals.as_mut().unwrap();
+    goals.push(goals[0].clone());
+    let overhead = serde_json::to_vec(&sample).unwrap().len();
+    context
+        .track(
+            "g",
+            serde_json::json!({"p": "x".repeat(9 * MIB + 1 - overhead)}),
+        )
+        .unwrap();
+    context.publish().unwrap();
+    let puts = server.puts();
+    assert_eq!(puts.len(), 2);
+    assert_eq!(puts[0].body.len(), first);
+    assert!(puts[1].body.len() < 9 * MIB);
+}
