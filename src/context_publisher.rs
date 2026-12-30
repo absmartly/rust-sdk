@@ -1,5 +1,10 @@
 use crate::models::PublishParams;
-use crate::sdk::{blocking_client, run_blocking, send_publish, Config};
+use crate::sdk::{blocking_client, run_blocking, send_publish, Config, Error};
+
+pub(crate) enum Publisher {
+    Default(Box<DefaultContextPublisher>),
+    Custom(Box<dyn ContextPublisher>),
+}
 
 /// Delivers a context's pending events to the ABsmartly collector.
 pub trait ContextPublisher: Send + Sync {
@@ -46,6 +51,118 @@ impl ContextPublisher for DefaultContextPublisher {
             send_publish(&client, &config, &application_version, &params)
                 .await
                 .map_err(|e| format!("Publish failed: {}", e))
+        })?
+    }
+}
+
+const TARGET_BYTES: usize = 9 * 1024 * 1024;
+const MAX_BYTES: usize = 10 * 1024 * 1024;
+const MAX_MESSAGES: usize = 9000;
+
+fn wire_size(value: &impl serde::Serialize) -> Result<usize, String> {
+    serde_json::to_vec(value)
+        .map(|bytes| bytes.len())
+        .map_err(|error| format!("Publish failed: {error}"))
+}
+
+fn is_payload_too_large(error: &Error) -> bool {
+    match error {
+        Error::HttpError(error) => error.status() == Some(reqwest::StatusCode::PAYLOAD_TOO_LARGE),
+        Error::HttpStatus(413) => true,
+        _ => false,
+    }
+}
+
+impl DefaultContextPublisher {
+    pub(crate) fn publish_pending(
+        &self,
+        params: &PublishParams,
+        accepted: &mut [bool],
+    ) -> Result<(), String> {
+        run_blocking(async {
+            let client = blocking_client(self.config.timeout_ms.unwrap_or(3000))?;
+            let exposures = params.exposures.as_deref().unwrap_or_default();
+            let goals = params.goals.as_deref().unwrap_or_default();
+            let total = exposures.len() + goals.len();
+            let limit = (MAX_MESSAGES / params.units.len().max(1)).max(1);
+            let mut batch = PublishParams {
+                published_at: params.published_at,
+                units: params.units.clone(),
+                hashed: params.hashed,
+                exposures: None,
+                goals: None,
+                attributes: params.attributes.clone(),
+            };
+            let envelope = wire_size(&batch)?;
+            if envelope >= MAX_BYTES {
+                return Err("Publish metadata exceeds the collector size limit".to_string());
+            }
+
+            let mut start = 0;
+            let mut batch_limit = limit;
+            let mut rejected = 0;
+            let mut failure = None;
+            while start < total {
+                let mut end = start;
+                let mut bytes = envelope;
+                while end < total && end - start < batch_limit {
+                    let item_bytes = if end < exposures.len() {
+                        wire_size(&exposures[end])?
+                            + if end == start {
+                                r#","exposures":[]"#.len()
+                            } else {
+                                1
+                            }
+                    } else {
+                        wire_size(&goals[end - exposures.len()])?
+                            + if end == start || end == exposures.len() {
+                                r#","goals":[]"#.len()
+                            } else {
+                                1
+                            }
+                    };
+                    if end != start && bytes + item_bytes > TARGET_BYTES {
+                        break;
+                    }
+                    bytes += item_bytes;
+                    end += 1;
+                }
+
+                if bytes > MAX_BYTES {
+                    failure = Some("Publish event exceeds the collector size limit".to_string());
+                    start = end;
+                    continue;
+                }
+
+                batch.exposures = (start < exposures.len())
+                    .then(|| exposures[start..end.min(exposures.len())].to_vec());
+                batch.goals = (end > exposures.len()).then(|| {
+                    goals[start.saturating_sub(exposures.len())..end - exposures.len()].to_vec()
+                });
+                match send_publish(&client, &self.config, &self.application_version, &batch).await {
+                    Ok(()) => {
+                        accepted[start..end].fill(true);
+                        if rejected > 0 {
+                            batch_limit = limit;
+                        }
+                        rejected = 0;
+                    }
+                    Err(error) if is_payload_too_large(&error) => {
+                        if end - start > 1 {
+                            batch_limit = (end - start).div_ceil(2);
+                            continue;
+                        }
+                        rejected += 1;
+                        if rejected >= 2 {
+                            return Err(format!("Publish failed: {error}"));
+                        }
+                        failure = Some(format!("Publish failed: {error}"));
+                    }
+                    Err(error) => return Err(format!("Publish failed: {error}")),
+                }
+                start = end;
+            }
+            failure.map_or(Ok(()), Err)
         })?
     }
 }

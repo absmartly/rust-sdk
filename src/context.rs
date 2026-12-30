@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::assigner::VariantAssigner;
-use crate::context_publisher::ContextPublisher;
+use crate::context_publisher::{ContextPublisher, DefaultContextPublisher, Publisher};
 use crate::matcher::{AudienceMatcher, RuleAction};
 use crate::models::*;
 use crate::switchback::{self, AttributePath, Serving};
@@ -282,7 +282,7 @@ pub struct Context {
     publish_delay: i64,
     refresh_period: i64,
     data_fetcher: Option<DataFetcher>,
-    publisher: Option<Box<dyn ContextPublisher>>,
+    publisher: Option<Publisher>,
     /// The client's `application` and `environment` names, seeded under
     /// user attributes when evaluating audiences and rules.
     system_attrs: HashMap<String, Value>,
@@ -434,7 +434,11 @@ impl Context {
     }
 
     pub fn set_publisher(&mut self, publisher: Box<dyn ContextPublisher>) {
-        self.publisher = Some(publisher);
+        self.publisher = Some(Publisher::Custom(publisher));
+    }
+
+    pub(crate) fn set_default_publisher(&mut self, publisher: DefaultContextPublisher) {
+        self.publisher = Some(Publisher::Default(Box::new(publisher)));
     }
 
     /// Record the client's `application` and `environment` names so audiences
@@ -1307,7 +1311,22 @@ impl Context {
         let params = self.build_publish_params();
 
         if let Some(publisher) = &self.publisher {
-            if let Err(e) = publisher.publish(&params) {
+            let result = match publisher {
+                Publisher::Custom(custom) => custom.publish(&params),
+                Publisher::Default(default) => {
+                    let mut accepted = vec![false; self.pending];
+                    let result = default.publish_pending(&params, &mut accepted);
+                    if result.is_err() {
+                        let mut delivered = accepted.into_iter();
+                        self.exposures
+                            .retain(|_| !delivered.next().unwrap_or(false));
+                        self.goals.retain(|_| !delivered.next().unwrap_or(false));
+                        self.pending = self.exposures.len() + self.goals.len();
+                    }
+                    result
+                }
+            };
+            if let Err(e) = result {
                 self.log_error(&e);
                 return Err(e);
             }
@@ -1317,6 +1336,9 @@ impl Context {
         self.exposures.clear();
         self.goals.clear();
 
+        if self.event_logger.is_none() {
+            return Ok(());
+        }
         match serde_json::to_value(&params) {
             Ok(value) => self.log_event("publish", Some(value)),
             Err(e) => {

@@ -327,9 +327,9 @@ Sometimes it is necessary to ensure all events have been published to the ABsmar
 context.publish()?;
 ```
 
-`publish()` returns `Err` when the collector does not accept the events. The events then stay pending, so a later `publish()` sends them again, and the event logger receives an `error` event.
+The publisher installed by `Client` sends sequential requests targeting 9 MiB of UTF-8 JSON and 9,000 messages after unit expansion. A single event can use up to 10 MiB including shared attributes. HTTP 413 triggers smaller requests. A rejected event stays pending while other events can proceed. Two consecutive single-event HTTP 413 responses stop the attempt.
 
-On a multi-thread tokio runtime the default publisher waits for the collector's response. A current-thread runtime cannot block, so there the request is sent in the background: `publish()` returns `Ok(())` before the response arrives, and a failure is only logged. To get the result on a current-thread runtime, call `client.publish(&context.get_publish_params()).await` yourself.
+On any runtime, `publish()` waits for delivery and returns `Err` on failure. The event logger receives an `error` event. A later `publish()` or `finalize()` retries only unconfirmed events. Publishers supplied via `set_publisher()` still receive all pending events in one call.
 
 ### Finalizing
 

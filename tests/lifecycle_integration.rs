@@ -76,9 +76,12 @@ async fn read_request(stream: &mut tokio::net::TcpStream) -> Request {
                         .flatten()
                 })
                 .unwrap_or(0);
-            if buf.len() - (end + 4) >= length {
-                break;
+            let received = buf.len();
+            if received < end + 4 + length {
+                buf.resize(end + 4 + length, 0);
+                stream.read_exact(&mut buf[received..]).await.unwrap();
             }
+            break;
         }
     }
 
@@ -580,4 +583,188 @@ async fn zero_timeout_disables_deadline_for_publish_and_refresh() {
     sdk.create_context([("session_id", "user-2")], None)
         .await
         .expect("async client also supports a disabled deadline");
+}
+
+async fn batch_context(statuses: &[u16]) -> (Server, absmartly::Context) {
+    let server = start_server(Plan {
+        put: statuses.iter().copied().collect(),
+        ..Default::default()
+    })
+    .await;
+    let context = sdk(&server.base)
+        .create_context([("session_id", "user-1")], None)
+        .await
+        .unwrap();
+    (server, context)
+}
+
+fn sent_names(server: &Server) -> Vec<Vec<String>> {
+    server
+        .puts()
+        .iter()
+        .map(|request| {
+            let body: Value = serde_json::from_str(&request.body).unwrap();
+            ["exposures", "goals"]
+                .iter()
+                .filter_map(|key| body[key].as_array())
+                .flatten()
+                .map(|event| event["name"].as_str().unwrap().to_string())
+                .collect()
+        })
+        .collect()
+}
+
+const MIB: usize = 1024 * 1024;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn batches_drain_after_authorization_recovers() {
+    let (server, mut context) = batch_context(&[401, 401]).await;
+    context.set_attribute("region", "東京").unwrap();
+    for name in ["a", "b", "c"] {
+        context
+            .track(name, serde_json::json!({"value": "é".repeat(1_850_000)}))
+            .unwrap();
+        if name != "c" {
+            assert!(context.publish().unwrap_err().contains("401"));
+        }
+    }
+    assert_eq!(context.pending(), 3);
+    context.publish().unwrap();
+    let sizes: Vec<_> = server.puts().iter().map(|r| r.body.len()).collect();
+    assert!(sizes.iter().all(|n| *n <= 9 * MIB), "{sizes:?}");
+    assert_eq!(
+        sent_names(&server),
+        [vec!["a"], vec!["a", "b"], vec!["a", "b"], vec!["c"]]
+    );
+    assert_eq!(context.pending(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn batches_account_for_units_and_restore_only_the_failed_suffix() {
+    let (server, mut context) = batch_context(&[200, 401]).await;
+    context.set_unit("user", "second").unwrap();
+    context.treatment("exp_test").unwrap();
+    for i in 0..4500 {
+        context.track(&i.to_string(), Value::Null).unwrap();
+    }
+    assert!(context.publish().unwrap_err().contains("401"));
+    assert_eq!(context.pending(), 1);
+    context.track("new", Value::Null).unwrap();
+    context.publish().unwrap();
+    let sent = sent_names(&server);
+    assert_eq!(sent[0].len(), 4500);
+    assert_eq!(sent[0][0], "exp_test");
+    assert_eq!(sent[1], ["4499"]);
+    assert_eq!(sent[2], ["4499", "new"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn batches_skip_a_rejected_singleton_and_retry_it_on_finalize() {
+    let (server, mut context) = batch_context(&[413, 413, 200, 413, 200]).await;
+    for name in ["a", "b", "c"] {
+        context.track(name, Value::Null).unwrap();
+    }
+    assert!(context.finalize().unwrap_err().contains("413"));
+    assert_eq!(context.pending(), 1);
+    context.finalize().unwrap();
+    assert_eq!(
+        sent_names(&server),
+        [
+            vec!["a", "b", "c"],
+            vec!["a", "b"],
+            vec!["a"],
+            vec!["b"],
+            vec!["c"],
+            vec!["b"]
+        ]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn batches_stop_after_two_consecutive_remote_singleton_rejections() {
+    let (server, mut context) = batch_context(&[413; 4]).await;
+    for name in ["a", "b", "c", "d"] {
+        context.track(name, Value::Null).unwrap();
+    }
+    assert!(context.publish().is_err());
+    assert_eq!(server.puts().len(), 4);
+    assert_eq!(context.pending(), 4);
+    context.publish().unwrap();
+    assert_eq!(sent_names(&server)[4], ["a", "b", "c", "d"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn batches_keep_oversized_events_and_send_a_large_singleton() {
+    let (server, mut context) = batch_context(&[]).await;
+    for (name, size) in [("too-large", 10 * MIB), ("large", 9 * MIB), ("small", 1)] {
+        context
+            .track(name, serde_json::json!({"value": "x".repeat(size)}))
+            .unwrap();
+    }
+    assert!(context.publish().is_err());
+    assert_eq!(sent_names(&server), [vec!["large"], vec!["small"]]);
+    assert!((9 * MIB + 1..=10 * MIB).contains(&server.puts()[0].body.len()));
+    assert_eq!(context.pending(), 1);
+    assert!(context.publish().is_err());
+    assert_eq!(server.puts().len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn batches_include_exact_wire_boundaries_and_shared_attributes() {
+    let (server, mut context) = batch_context(&[]).await;
+    context.set_attribute("region", "東京").unwrap();
+    context.treatment("exp_test").unwrap();
+    context.track("g", serde_json::json!({"p": ""})).unwrap();
+    let mut sample = context.get_publish_params();
+    let overhead = serde_json::to_vec(&sample).unwrap().len();
+    sample.exposures = None;
+    let single = serde_json::to_vec(&sample).unwrap().len();
+    context.track("g", serde_json::json!({"p": ""})).unwrap();
+    let pair = serde_json::to_vec(&context.get_publish_params())
+        .unwrap()
+        .len();
+    let goal_size = pair - overhead;
+    for size in [
+        9 * MIB - pair - goal_size,
+        10 * MIB - single,
+        10 * MIB - single + 1,
+    ] {
+        context
+            .track("g", serde_json::json!({"p": "x".repeat(size)}))
+            .unwrap();
+    }
+    assert!(context.publish().is_err());
+    let sizes: Vec<_> = server
+        .puts()
+        .iter()
+        .map(|request| request.body.len())
+        .collect();
+    assert_eq!(sizes, [9 * MIB, 10 * MIB]);
+    assert_eq!(context.pending(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn batches_keep_custom_publishers_on_the_single_call_contract() {
+    struct Custom(Arc<Mutex<Vec<usize>>>);
+    impl absmartly::ContextPublisher for Custom {
+        fn publish(&self, params: &absmartly::PublishParams) -> Result<(), String> {
+            let mut counts = self.0.lock().unwrap();
+            counts.push(params.goals.as_ref().unwrap().len());
+            if counts.len() == 1 {
+                return Err("HTTP error: 413".to_string());
+            }
+            Ok(())
+        }
+    }
+    let (server, mut context) = batch_context(&[]).await;
+    let counts = Arc::new(Mutex::new(Vec::new()));
+    context.set_publisher(Box::new(Custom(counts.clone())));
+    for _ in 0..9001 {
+        context.track("g", Value::Null).unwrap();
+    }
+    assert!(context.publish().is_err());
+    assert_eq!(context.pending(), 9001);
+    context.publish().unwrap();
+    assert_eq!(*counts.lock().unwrap(), [9001, 9001]);
+    assert!(server.puts().is_empty());
 }
