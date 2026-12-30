@@ -65,6 +65,22 @@ pub(crate) struct Deferred {
     exposures: usize,
     goals: usize,
     next: usize,
+    retry_first: bool,
+}
+
+impl Deferred {
+    fn reject(&mut self, exposure: bool, retrying: bool) {
+        if retrying {
+            self.next += 1;
+        } else if exposure {
+            if self.goals > 0 && self.next >= self.exposures {
+                self.next += 1;
+            }
+            self.exposures += 1;
+        } else {
+            self.goals += 1;
+        }
+    }
 }
 
 fn wire_size(value: &impl serde::Serialize) -> Result<usize, String> {
@@ -161,7 +177,7 @@ impl DefaultContextPublisher {
             };
             let skip_exposures = cursor.min(previous.exposures);
             let skip_goals = cursor - skip_exposures;
-            let ranges = [
+            let mut ranges = [
                 (false, previous.exposures..split),
                 (false, split + previous.goals..total),
                 (true, skip_exposures..previous.exposures),
@@ -172,9 +188,19 @@ impl DefaultContextPublisher {
                 (true, 0..skip_exposures),
                 (true, exposures.len()..exposures.len() + skip_goals),
             ];
+            if previous.retry_first {
+                ranges.rotate_left(2);
+            }
+            deferred.next = cursor;
+            deferred.retry_first = false;
             for (retrying, range) in ranges {
+                if range.is_empty() {
+                    continue;
+                }
+                deferred.retry_first =
+                    !retrying && !previous.retry_first && previous.exposures + previous.goals > 0;
                 let mut start = range.start;
-                if retrying && !range.is_empty() {
+                if retrying {
                     deferred.next = if start < exposures.len() {
                         start
                     } else {
@@ -184,17 +210,9 @@ impl DefaultContextPublisher {
                 while start < range.end {
                     let (end, bytes) =
                         batch_end(exposures, goals, start, range.end, batch_limit, envelope)?;
-                    let rejected_prefix = if start < exposures.len() {
-                        &mut deferred.exposures
-                    } else {
-                        &mut deferred.goals
-                    };
+                    let exposure = start < exposures.len();
                     if bytes > MAX_BYTES {
-                        if retrying {
-                            deferred.next += 1;
-                        } else {
-                            *rejected_prefix += 1;
-                        }
+                        deferred.reject(exposure, retrying);
                         failure =
                             Some("Publish event exceeds the collector size limit".to_string());
                         start = end;
@@ -218,7 +236,11 @@ impl DefaultContextPublisher {
                         Ok(()) => {
                             accepted[start..end].fill(true);
                             if retrying {
-                                *rejected_prefix -= end - start;
+                                if exposure {
+                                    deferred.exposures -= end - start;
+                                } else {
+                                    deferred.goals -= end - start;
+                                }
                             }
                             if rejected > 0 {
                                 batch_limit = limit;
@@ -231,11 +253,7 @@ impl DefaultContextPublisher {
                                 batch_limit = (end - start).div_ceil(2);
                                 continue;
                             }
-                            if retrying {
-                                deferred.next += 1;
-                            } else {
-                                *rejected_prefix += 1;
-                            }
+                            deferred.reject(exposure, retrying);
                             rejected += 1;
                             if rejected >= 2 {
                                 return Err(format!("Publish failed: {error}"));
