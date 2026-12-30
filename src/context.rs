@@ -1277,10 +1277,10 @@ impl Context {
 
     /// Send the pending exposures and goals to the publisher.
     ///
-    /// `Err` before the context is ready and once it is finalizing or
-    /// finalized. On success the queue is cleared and `publish` is emitted. If
-    /// the publisher returns `Err`, the events stay pending (so a later
-    /// `publish()` retries them), `error` is emitted, and the error is returned.
+    #[doc = "Returns `Err` before the context is ready and once it is finalizing or finalized."]
+    #[doc = "On success, the queue is cleared and `publish` is emitted. On publisher failure,"]
+    #[doc = "only unconfirmed events remain pending for retry. If some batches succeeded,"]
+    #[doc = "`publish` is emitted for the confirmed events before `error`. The call returns `Err`."]
     ///
     /// A failed context (data never loaded) does not publish: its queue is
     /// discarded with an `error` event, as in the JS SDK.
@@ -1371,9 +1371,8 @@ impl Context {
 
     /// Publish any pending events, then seal the context and emit `finalize`.
     ///
-    /// If that publish fails, the context is not finalized: it returns to its
-    /// previous state with the events still pending, and the error is returned
-    /// so the caller can retry.
+    #[doc = "If publishing fails, the context returns to its previous state and the call returns"]
+    #[doc = "`Err`. As with [`publish`](Self::publish), only unconfirmed events remain pending for retry."]
     pub fn finalize(&mut self) -> Result<(), String> {
         if self.is_finalized() {
             return Ok(());
