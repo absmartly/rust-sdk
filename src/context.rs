@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::assigner::VariantAssigner;
-use crate::context_publisher::ContextPublisher;
+use crate::context_publisher::{ContextPublisher, DefaultContextPublisher, Publisher};
 use crate::matcher::{AudienceMatcher, RuleAction};
 use crate::models::*;
 use crate::switchback::{self, AttributePath, Serving};
@@ -282,7 +282,7 @@ pub struct Context {
     publish_delay: i64,
     refresh_period: i64,
     data_fetcher: Option<DataFetcher>,
-    publisher: Option<Box<dyn ContextPublisher>>,
+    publisher: Option<Publisher>,
     /// The client's `application` and `environment` names, seeded under
     /// user attributes when evaluating audiences and rules.
     system_attrs: HashMap<String, Value>,
@@ -434,7 +434,11 @@ impl Context {
     }
 
     pub fn set_publisher(&mut self, publisher: Box<dyn ContextPublisher>) {
-        self.publisher = Some(publisher);
+        self.publisher = Some(Publisher::Custom(publisher));
+    }
+
+    pub(crate) fn set_default_publisher(&mut self, publisher: DefaultContextPublisher) {
+        self.publisher = Some(Publisher::Default(Box::new(publisher), Default::default()));
     }
 
     /// Record the client's `application` and `environment` names so audiences
@@ -1273,10 +1277,10 @@ impl Context {
 
     /// Send the pending exposures and goals to the publisher.
     ///
-    /// `Err` before the context is ready and once it is finalizing or
-    /// finalized. On success the queue is cleared and `publish` is emitted. If
-    /// the publisher returns `Err`, the events stay pending (so a later
-    /// `publish()` retries them), `error` is emitted, and the error is returned.
+    #[doc = "Returns `Err` before the context is ready and once it is finalizing or finalized."]
+    #[doc = "On success, the queue is cleared and `publish` is emitted. On publisher failure,"]
+    #[doc = "only unconfirmed events remain pending for retry. If some batches succeeded,"]
+    #[doc = "`publish` is emitted for the confirmed events before `error`. The call returns `Err`."]
     ///
     /// A failed context (data never loaded) does not publish: its queue is
     /// discarded with an `error` event, as in the JS SDK.
@@ -1304,10 +1308,41 @@ impl Context {
             return Ok(());
         }
 
-        let params = self.build_publish_params();
+        let mut params = self.build_publish_params();
 
-        if let Some(publisher) = &self.publisher {
-            if let Err(e) = publisher.publish(&params) {
+        if let Some(publisher) = &mut self.publisher {
+            let result = match publisher {
+                Publisher::Custom(custom) => custom.publish(&params),
+                Publisher::Default(default, deferred) => {
+                    let mut accepted = vec![false; self.pending];
+                    let result = default.publish_pending(&params, &mut accepted, deferred);
+                    if result.is_err() {
+                        let mut delivered = accepted.iter().copied();
+                        self.exposures
+                            .retain(|_| !delivered.next().unwrap_or(false));
+                        self.goals.retain(|_| !delivered.next().unwrap_or(false));
+                        self.pending = self.exposures.len() + self.goals.len();
+                        if self.pending < accepted.len() {
+                            let mut delivered = accepted.into_iter();
+                            if let Some(events) = &mut params.exposures {
+                                events.retain(|_| delivered.next().unwrap_or(false));
+                                if events.is_empty() {
+                                    params.exposures = None;
+                                }
+                            }
+                            if let Some(events) = &mut params.goals {
+                                events.retain(|_| delivered.next().unwrap_or(false));
+                                if events.is_empty() {
+                                    params.goals = None;
+                                }
+                            }
+                            self.log_delivery(&params);
+                        }
+                    }
+                    result
+                }
+            };
+            if let Err(e) = result {
                 self.log_error(&e);
                 return Err(e);
             }
@@ -1317,14 +1352,17 @@ impl Context {
         self.exposures.clear();
         self.goals.clear();
 
-        match serde_json::to_value(&params) {
+        self.log_delivery(&params);
+        Ok(())
+    }
+
+    fn log_delivery(&self, params: &PublishParams) {
+        match serde_json::to_value(params) {
             Ok(value) => self.log_event("publish", Some(value)),
             Err(e) => {
                 error!("Failed to serialize publish params: {}", e);
             }
         }
-
-        Ok(())
     }
 
     pub fn get_publish_params(&mut self) -> PublishParams {
@@ -1333,9 +1371,8 @@ impl Context {
 
     /// Publish any pending events, then seal the context and emit `finalize`.
     ///
-    /// If that publish fails, the context is not finalized: it returns to its
-    /// previous state with the events still pending, and the error is returned
-    /// so the caller can retry.
+    #[doc = "If publishing fails, the context returns to its previous state and the call returns"]
+    #[doc = "`Err`. As with [`publish`](Self::publish), only unconfirmed events remain pending for retry."]
     pub fn finalize(&mut self) -> Result<(), String> {
         if self.is_finalized() {
             return Ok(());

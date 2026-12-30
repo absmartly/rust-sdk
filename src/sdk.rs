@@ -671,10 +671,10 @@ impl Client {
             }
         }
 
-        context.set_publisher(Box::new(DefaultContextPublisher::from_config(
+        context.set_default_publisher(DefaultContextPublisher::from_config(
             self.config.clone(),
             self.application_version.clone(),
-        )));
+        ));
 
         let config = self.config.clone();
         let application_version = self.application_version.clone();
